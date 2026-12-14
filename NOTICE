@@ -188,10 +188,52 @@ The above copyright notice and this permission notice shall be included in all c
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
+Linux Wayland window decorations
+-------------------------------
+sctk-adwaita 0.10.1 (https://github.com/PolyMeilex/sctk-adwaita,
+commit d5f343c45c04d4a026db57f76760819b7325db00) is used by winit on Linux
+for vector window controls. Its title-font features are disabled: no Cantarell
+font is embedded by this dependency and no font file is added to this repo.
+
+sctk-adwaita's MIT licence:
+
+MIT License
+
+Copyright (c) 2022 Bartłomiej Maryńczak
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
 Changes made for ShareCraft
 
 - This is a modified version of WordCraft, maintained by ThineCraft at https://github.com/ThineCraft/WordCraft. It is not the original. 2026-11-10
 - Removed the ArtCraft brand kit (docs/brand/: logos, marks and brand licence) and its rows in ATTRIBUTION.md. 2026-11-10
-- About dialog (crates/ui-egui/src/dialogs/dispatch.rs): now says "Based on WordCraft by the ArtCraft team." and no longer links to the ArtCraft site or chat. 2026-11-10
+- About dialog (crates/ui-egui/src/credits.rs): says "Based on WordCraft by the ArtCraft team." and does not link to the ArtCraft site or chat. 2026-11-10
 - README.md: removed the ArtCraft logo and mark images and the brand-trademark paragraph that pointed at docs/brand/. 2026-11-10
 - Removed the "Join the ArtCraft community on Discord" button (title bar, backstage menu, Review ribbon, keytips) and its ui.discord command; the show_discord setting is kept but does nothing. 2026-11-10
+- Hosted pages (a web page that runs WordCraft and sends it a document) start on a blank document, and the person there cannot create, open, close or recover another. 2026-11-10
+- Hosted pages refuse the mail merges that would open a new document. 2026-11-10
+- Hosted pages open only documents the host page sends, each in place of the one shown, edited or not. 2026-11-10
+- Hosted pages: a password-protected document from the host also takes the place of the one shown. 2026-11-11
+- Updated from the original, https://github.com/storytold/wordcraft, at commit d7e82dd03; the changes above were carried over to its new user interface. 2026-12-14
+- Hosted pages also refuse Quit, File > Close by any route, the built-in file browser's Open, Save as Word Template, and macros or Repeat whose commands would create, open or close a document. 2026-12-14
+- Removed the new title bar and File menu Discord buttons, their two icons, the "Show the community button" option, and the ArtCraft site and Discord links in the Nightly About dialog. 2026-12-14
+- The MCP server's instructions and website address name the original's source code instead of the ArtCraft site and Discord, and the sample document's example link goes to example.com. 2026-12-14
+- README.md: removed the Discord badge, the ArtCraft site links, the community note and the Crafting Apps section. 2026-12-14
+- packaging/: the installers' home page, update and help links go to https://github.com/ThineCraft/WordCraft instead of the ArtCraft site and Discord. 2026-12-14
+- Removed .github/workflows/notify-services.yml, which reported every release to ArtCraft's services. 2026-12-14
