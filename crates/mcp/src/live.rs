@@ -167,7 +167,10 @@ impl LiveConfig {
             launch: None,
             launch_timeout: agents::LAUNCH_TIMEOUT,
             allowed: agents_allowed_now,
-            default_folder: craft::control::agents::default_folder(APP_NAME),
+            default_folder: wordcraft_engine::bundle::default_agent_folder(
+                craft::control::agents::default_folder(APP_NAME),
+                wordcraft_engine::bundle::BUNDLE,
+            ),
             bind_roots: true,
         }
     }

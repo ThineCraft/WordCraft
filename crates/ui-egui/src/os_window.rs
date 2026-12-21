@@ -4,7 +4,12 @@
 //! rules can match them. Without one the app id is empty.
 
 /// Matches the `.desktop` file and hicolor icon name, so Wayland docks pick up the icon.
-pub const APP_ID: &str = "ai.storyteller.wordcraft";
+pub const APP_ID: &str = stable_id(wordcraft_engine::bundle::BUNDLE);
+
+/// The stable app id: the ThineCraft bundle's WordCraft is `io.thinecraft.wordcraft`.
+pub const fn stable_id(bundle: bool) -> &'static str {
+    if bundle { "io.thinecraft.wordcraft" } else { "ai.storyteller.wordcraft" }
+}
 
 /// Immutable startup identity. The desktop selects it before any UI/runtime service is created.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +70,13 @@ mod tests {
         assert_ne!(id_for(LaunchIdentity::NightlyV1), APP_ID);
         assert!(stable_services_for(LaunchIdentity::Stable));
         assert!(!stable_services_for(LaunchIdentity::NightlyV1));
+    }
+
+    #[test]
+    fn the_bundle_has_its_own_app_id() {
+        assert_eq!(stable_id(true), "io.thinecraft.wordcraft");
+        assert_eq!(stable_id(false), "ai.storyteller.wordcraft");
+        assert_ne!(id_for(LaunchIdentity::NightlyV1), stable_id(true));
     }
 
     #[test]

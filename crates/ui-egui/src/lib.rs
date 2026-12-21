@@ -11,6 +11,9 @@
 pub const UPDATE_APP: craft::update::app::App = craft::update::app::App {
     icon_png: Some(include_bytes!("../../../assets/app-icon/hicolor/128x128/apps/ai.storyteller.wordcraft.png")),
     accent: Some([0x3f, 0x5f, 0xe0]),
+    // The ThineCraft bundle's WordCraft is its own package, released from ThineCraft/WordCraft.
+    repo: if wordcraft_engine::bundle::BUNDLE { "ThineCraft/WordCraft" } else { craft::update::suite::WORDCRAFT.repo },
+    bundle_id_override: if wordcraft_engine::bundle::BUNDLE { Some("io.thinecraft.wordcraft") } else { craft::update::suite::WORDCRAFT.bundle_id_override },
     ..craft::update::suite::WORDCRAFT
 };
 

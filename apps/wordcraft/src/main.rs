@@ -29,6 +29,9 @@ mod primary;
 mod process_identity;
 mod profile_root;
 mod region;
+/// The ThineCraft bundle hands files from a later launch to the running window.
+#[cfg(feature = "thinecraft-bundle")]
+mod single_instance;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -650,7 +653,8 @@ fn main() -> eframe::Result {
     let Some(arguments) = prepare_launch() else { return Ok(()) };
     // Windows: the update helper is a copy of this program started with `--finish-update`.
     // A Nightly never updates itself: the Launcher owns its updates.
-    #[cfg(windows)]
+    // The ThineCraft bundle is updated by its installer, so it has no helper mode.
+    #[cfg(all(windows, not(feature = "thinecraft-bundle")))]
     if !launch_profile::current().is_nightly()
         && let Some(result) = craft::update::self_update::finish(&wordcraft_ui_egui::UPDATE_APP, &arguments)
     {
@@ -678,6 +682,9 @@ fn main() -> eframe::Result {
     }
     let mut flags = ControlOptions::default();
     let mut sample = false;
+    // `--new-window` only exists in the ThineCraft bundle, where it skips the hand-off of files to a
+    // running window; elsewhere it stays what it always was, a document name.
+    let mut new_window = false;
     let (args, other_files) = text_args(arguments);
     // The Launcher's own hand-off: `--` ends the options, so nothing after it is read as one and
     // the separator itself never becomes a document.
@@ -719,6 +726,7 @@ fn main() -> eframe::Result {
                 None => missing_value = Some("--control-token-file"),
             },
             "--sample" => sample = true,
+            "--new-window" if cfg!(feature = "thinecraft-bundle") => new_window = true,
             "--version" => {
                 // A nightly build reported its channel line before this parser ran.
                 println!("wordcraft {} ({})", env!("CARGO_PKG_VERSION"), build_sha());
@@ -764,6 +772,22 @@ fn main() -> eframe::Result {
         complain(format_args!("a WordCraft Nightly window does not start a control server; open documents through ArtCraft Launcher"));
         std::process::exit(2);
     }
+    // The ThineCraft bundle: a launch that only names files (DriveCraft's Open with starts
+    // `wordcraft -- <file>`) hands them to the WordCraft already running and exits. Absolute for
+    // this instance too, so a document opens the same wherever the launch came from.
+    #[cfg(feature = "thinecraft-bundle")]
+    let (files, instance) = {
+        let absolute = single_instance::absolute(&files);
+        let other_options = sample || control.port.is_some() || control.token.is_some() || control.token_file.is_some();
+        let may_hand_off = single_instance::may_hand_off(&files, !other_files.is_empty(), new_window, other_options);
+        match single_instance::claim(&absolute, may_hand_off, launch_profile::current().root()) {
+            single_instance::Claim::HandedOff => return Ok(()),
+            single_instance::Claim::Primary(server) => (absolute, Some(server)),
+            single_instance::Claim::Alone => (absolute, None::<single_instance::Server>),
+        }
+    };
+    #[cfg(not(feature = "thinecraft-bundle"))]
+    let _ = new_window;
     let nightly = launch_profile::current().is_nightly();
     let settings_dir = wordcraft_control_key::settings_dir();
     // The log file lives in the settings directory, next to the preferences; opened after the
@@ -849,6 +873,11 @@ fn main() -> eframe::Result {
     // Registered before the event loop starts, so it catches the Finder event that launched us as
     // well as later ones. Lives until the event loop returns.
     let drops = intake.sender();
+    // Files that later launches hand over, including any that arrived while the window started.
+    #[cfg(feature = "thinecraft-bundle")]
+    if let Some(server) = &instance {
+        server.attach(&drops);
+    }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let dialog_windows = Arc::new(DialogWindows::default());
     options.viewport_hooks = Some(Arc::new(ChildWindows {
@@ -956,7 +985,8 @@ fn main() -> eframe::Result {
         } else {
             app.set_startup_update_check(true);
             // After the preferences, so the reason it gives is in the interface language.
-            if updates_unsafe {
+            // The ThineCraft bundle never updates itself: its installer does.
+            if updates_unsafe || wordcraft_engine::bundle::BUNDLE {
                 app.disable_self_update();
             }
         }
@@ -1525,6 +1555,14 @@ mod command_line_tests {
         // A real document path, as Windows hands one on: kept whole, in order, backslashes and spaces intact.
         let (_, files) = split_at_delimiter(launcher_argv(&[r"C:\Users\user\Holiday letter.docx", "a.file"]));
         assert_eq!(files, [r"C:\Users\user\Holiday letter.docx", "a.file"], "a real path after -- stays a document, in order");
+    }
+
+    /// DriveCraft starts `wordcraft -- <path>`: a name that looks like an option is one document.
+    #[test]
+    fn a_dash_name_after_the_separator_is_one_document() {
+        let (options, after) = split_at_delimiter(["--", "-odd.name"].map(String::from).to_vec());
+        assert!(options.is_empty(), "{options:?}");
+        assert_eq!(documents_to_open(options, after), ["-odd.name"]);
     }
 
     /// A document whose name looks like a LaunchServices option is one only after the separator: the strip

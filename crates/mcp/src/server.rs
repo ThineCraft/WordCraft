@@ -79,7 +79,7 @@ struct WordcraftTools {
 
 impl Tools for WordcraftTools {
     fn instructions(&self) -> String {
-        format!("{INSTRUCTIONS} Backend: {}. Source: https://github.com/storytold/wordcraft", self.backend.describe())
+        format!("{INSTRUCTIONS} Backend: {}. Source: {}", self.backend.describe(), wordcraft_engine::bundle::repo_url(wordcraft_engine::bundle::BUNDLE))
     }
 
     fn list(&mut self) -> Vec<Value> {
@@ -123,7 +123,7 @@ impl Server {
     pub fn new(backend: Box<dyn Backend>) -> Self {
         let info = Info { name: "wordcraft", title: "WordCraft", version: env!("CARGO_PKG_VERSION"), max_line: MAX_REQUEST_LINE };
         let options = Options {
-            website_url: Some("https://github.com/storytold/wordcraft".into()),
+            website_url: Some(wordcraft_engine::bundle::repo_url(wordcraft_engine::bundle::BUNDLE).into()),
             // Clients read every tool failure from the result, as before the shared core.
             tool_errors_as_results: true,
             strict_request_ids: true,

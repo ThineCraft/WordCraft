@@ -237,3 +237,4 @@ Changes made for ShareCraft
 - README.md: removed the Discord badge, the ArtCraft site links, the community note and the Crafting Apps section. 2026-12-14
 - packaging/: the installers' home page, update and help links go to https://github.com/ThineCraft/WordCraft instead of the ArtCraft site and Discord. 2026-12-14
 - Removed .github/workflows/notify-services.yml, which reported every release to ArtCraft's services. 2026-12-14
+- Added the cargo feature thinecraft-bundle (off by default) for the ThineCraft desktop installer: no self-update, the app id io.thinecraft.wordcraft, source and issue links to https://github.com/ThineCraft/WordCraft, the default agent folder Documents/ThineCraft/Agents/WordCraft, and files from a later launch passed to the running window (apps/wordcraft/src/single_instance.rs, ported from PdfCraft). 2026-12-21

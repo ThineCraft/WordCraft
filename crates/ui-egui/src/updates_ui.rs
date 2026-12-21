@@ -95,9 +95,21 @@ impl WordApp {
 /// for Updates shows.
 #[cfg(not(target_arch = "wasm32"))]
 fn refused_check() -> craft::update::updater::CheckSource {
-    let why = tl!("Updates are off in this window: WordCraft was started with another program's AppImage settings. Start WordCraft from its own menu entry to update it.")
-        .to_string();
+    let why = refusal_text(wordcraft_engine::bundle::BUNDLE);
     std::sync::Arc::new(move || Err(why.clone().into()))
+}
+
+/// Why the self-update is off: in the ThineCraft bundle updates come with the installer; otherwise
+/// the process carries another program's AppImage settings.
+#[cfg(not(target_arch = "wasm32"))]
+fn refusal_text(bundle: bool) -> String {
+    if bundle {
+        tl!("Updates are off in this window: WordCraft updates come with the ThineCraft installer. Install a newer ThineCraft installer to update it.")
+            .to_string()
+    } else {
+        tl!("Updates are off in this window: WordCraft was started with another program's AppImage settings. Start WordCraft from its own menu entry to update it.")
+            .to_string()
+    }
 }
 
 /// A check whose only answer is that the Launcher owns this build's updates.
@@ -224,8 +236,19 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         let status = app.updates_rt.updater.status();
-        assert!(matches!(status, Status::Failed(why) if why.contains("another program's AppImage")), "{status:?}");
+        let reason = if wordcraft_engine::bundle::BUNDLE { "ThineCraft installer" } else { "another program's AppImage" };
+        assert!(matches!(status, Status::Failed(why) if why.contains(reason)), "{status:?}");
         assert!(!app.updates_rt.updater.prompt_open(), "no update offered");
+    }
+
+    /// In the ThineCraft bundle the refusal says updates come with the installer, and says nothing of
+    /// an AppImage; elsewhere it is the AppImage text.
+    #[test]
+    fn the_bundle_refusal_points_at_the_installer_not_an_appimage() {
+        let bundle = super::refusal_text(true);
+        assert!(bundle.contains("ThineCraft installer") && !bundle.contains("AppImage"), "{bundle}");
+        let other = super::refusal_text(false);
+        assert!(other.contains("AppImage") && !other.contains("ThineCraft"), "{other}");
     }
 
     /// The first start after an update reports what it came to without a menu click: the check at

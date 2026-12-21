@@ -10,6 +10,11 @@ description = "WordCraft desktop app"
 [lints]
 workspace = true
 
+[features]
+# WordCraft as the ThineCraft desktop installer ships it, off by default: no self-update, the
+# ThineCraft app id, repository links and agent folder, and the single-instance hand-off of files.
+thinecraft-bundle = ["dep:uds_windows", "winsafe/advapi", "wordcraft-ui-egui/thinecraft-bundle", "wordcraft-engine/thinecraft-bundle"]
+
 [dependencies]
 wordcraft-doc = { workspace = true }
 wordcraft-engine = { workspace = true }
@@ -85,3 +90,6 @@ craft = { workspace = true, features = ["update"] }
 # The nightly Windows identity: an explicit AppUserModelID, so Nightly gets its own taskbar
 # button instead of sharing the stable app's (#16335's rule for the suite).
 winsafe = { version = "=0.0.29", default-features = false, features = ["user", "shell"] }
+# The bundle's single-instance hand-off (`single_instance.rs`): `std` has no Unix sockets on Windows.
+# Already in the lockfile; pinned as PdfCraft pins it.
+uds_windows = { version = "=1.2.1", optional = true }

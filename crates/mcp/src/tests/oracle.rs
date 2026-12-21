@@ -139,10 +139,11 @@ impl Server {
                 Ok(json!({
                     "protocolVersion": version,
                     "capabilities": {"tools": {}, "resources": {}},
-                    "serverInfo": {"name": "wordcraft", "title": "WordCraft", "version": env!("CARGO_PKG_VERSION"), "websiteUrl": "https://github.com/storytold/wordcraft"},
+                    "serverInfo": {"name": "wordcraft", "title": "WordCraft", "version": env!("CARGO_PKG_VERSION"), "websiteUrl": wordcraft_engine::bundle::repo_url(wordcraft_engine::bundle::BUNDLE)},
                     "instructions": format!(
-                        "{INSTRUCTIONS} Backend: {}. Source: https://github.com/storytold/wordcraft",
-                        self.backend.describe()
+                        "{INSTRUCTIONS} Backend: {}. Source: {}",
+                        self.backend.describe(),
+                        wordcraft_engine::bundle::repo_url(wordcraft_engine::bundle::BUNDLE)
                     ),
                 }))
             }

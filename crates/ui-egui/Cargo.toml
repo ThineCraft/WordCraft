@@ -8,6 +8,10 @@ description = "WordCraft egui front end (Word-style ribbon UI); swappable: nothi
 [lints]
 workspace = true
 
+[features]
+# The ThineCraft desktop installer's WordCraft (see `wordcraft-engine`'s `bundle`). Off by default.
+thinecraft-bundle = ["wordcraft-engine/thinecraft-bundle"]
+
 [dependencies]
 # The craft libraries through their one facade (`craft::ui`, `craft::i18n`, `craft::window`, `craft::update`, ...),
 # at the workspace's one craft-libs pin.

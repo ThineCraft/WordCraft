@@ -98,18 +98,27 @@ fn about_text(identity: crate::os_window::LaunchIdentity, commit: Option<&str>) 
 }
 
 fn about_info_for(identity: crate::os_window::LaunchIdentity, commit: Option<&str>) -> AboutInfo {
+    about_info_with(identity, commit, wordcraft_engine::bundle::BUNDLE)
+}
+
+/// [`about_info_for`] for a build that is, or isn't, the ThineCraft bundle's: the source and report
+/// links point at the repository the build comes from.
+fn about_info_with(identity: crate::os_window::LaunchIdentity, commit: Option<&str>, bundle: bool) -> AboutInfo {
     let (name, blurb, version) = about_text(identity, commit);
+    let repo = wordcraft_engine::bundle::repo_url(bundle);
+    let source = repo.strip_prefix("https://").unwrap_or(repo);
     if identity == crate::os_window::LaunchIdentity::NightlyV1 {
         return AboutInfo::new(name, blurb, version)
             .links([
-                AboutLink::new("Source code: github.com/storytold/wordcraft".to_string(), "https://github.com/storytold/wordcraft"),
+                AboutLink::new(format!("Source code: {source}"), repo),
                 // Opens only after a click; nothing is collected or sent automatically.
-                AboutLink::new("Report a problem".to_string(), "https://github.com/storytold/wordcraft/issues"),
+                AboutLink::new("Report a problem".to_string(), format!("{repo}/issues")),
             ])
             .built_with("MIT OR Apache-2.0. Copyright (c) 2026 ArtCraft Team and the WordCraft contributors.".to_string());
     }
+    let label = if bundle { format!("Source code: {source}") } else { tl!("Source code: github.com/storytold/wordcraft").to_string() };
     AboutInfo::new(name, blurb, version)
-        .links([AboutLink::new(tl!("Source code: github.com/storytold/wordcraft").to_string(), "https://github.com/storytold/wordcraft")])
+        .links([AboutLink::new(label, repo)])
         .built_with(tl!("MIT OR Apache-2.0. Copyright (c) 2026 ArtCraft Team and the WordCraft contributors.").to_string())
 }
 
@@ -146,11 +155,27 @@ mod nightly_about_tests {
     }
 
     #[test]
+    fn the_bundle_about_links_to_the_thinecraft_repository_and_keeps_the_credit() {
+        for identity in [LaunchIdentity::Stable, LaunchIdentity::NightlyV1] {
+            let info = super::about_info_with(identity, Some(COMMIT), true);
+            assert!(info.links.iter().any(|link| link.url == "https://github.com/ThineCraft/WordCraft"), "{identity:?}");
+            assert!(info.links.iter().all(|link| !link.url.contains("storytold")), "{identity:?}");
+        }
+        let nightly = super::about_info_with(LaunchIdentity::NightlyV1, Some(COMMIT), true);
+        assert!(nightly.links.iter().any(|link| link.url == "https://github.com/ThineCraft/WordCraft/issues"));
+        let (_, blurb, _) = super::about_text(LaunchIdentity::Stable, Some(COMMIT));
+        assert!(blurb.contains("Based on WordCraft by the ArtCraft team"), "the credit stays");
+        let other = super::about_info_with(LaunchIdentity::Stable, Some(COMMIT), false);
+        assert!(other.links.iter().any(|link| link.url == "https://github.com/storytold/wordcraft"));
+    }
+
+    #[test]
     fn only_the_nightly_about_offers_the_report_link_and_the_stable_name_is_unchanged() {
+        let issues = format!("{}/issues", wordcraft_engine::bundle::repo_url(wordcraft_engine::bundle::BUNDLE));
         let nightly = super::about_info_for(LaunchIdentity::NightlyV1, Some(COMMIT));
-        assert!(nightly.links.iter().any(|link| link.url == "https://github.com/storytold/wordcraft/issues"));
+        assert!(nightly.links.iter().any(|link| link.url == issues));
         let stable = super::about_info_for(LaunchIdentity::Stable, Some(COMMIT));
-        assert!(!stable.links.iter().any(|link| link.url == "https://github.com/storytold/wordcraft/issues"));
+        assert!(!stable.links.iter().any(|link| link.url == issues));
         let (name, _, _) = super::about_text(LaunchIdentity::Stable, Some(COMMIT));
         assert_eq!(name, "WordCraft");
     }

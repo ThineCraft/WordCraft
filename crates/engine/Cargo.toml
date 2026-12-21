@@ -13,6 +13,8 @@ workspace = true
 # ever makes receipt classification fail closed. Never enable this for a production build; the
 # UI's dev-dependencies enable it for its tests.
 test-support = []
+# The ThineCraft desktop installer's WordCraft (see `bundle.rs`). Off by default.
+thinecraft-bundle = []
 
 [dependencies]
 craft-mime.workspace = true
