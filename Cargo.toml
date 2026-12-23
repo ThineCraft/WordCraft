@@ -6,7 +6,7 @@ default-members = ["crates/*", "apps/wordcraft", "apps/wordcraft-cli", "xtask"]
 [workspace.metadata.cl]
 # Port build loop (craft-ui-port-kit): every member but xtask, so the baseline covers the
 # non-UI crates whose framework dependencies the next pin moves too.
-selection = ["wordcraft", "wordcraft-ui-egui", "wordcraft-web", "wordcraft-cli", "wordcraft-control-key", "wordcraft-doc", "wordcraft-docbin", "wordcraft-docx", "wordcraft-engine", "wordcraft-fonts", "wordcraft-formats", "wordcraft-geom", "wordcraft-layout", "wordcraft-mcp", "wordcraft-pdf", "wordcraft-render", "wordcraft-zotero"]
+selection = ["wordcraft", "wordcraft-ui-egui", "wordcraft-web", "wordcraft-cli", "wordcraft-coauthor", "wordcraft-control-key", "wordcraft-doc", "wordcraft-docbin", "wordcraft-docx", "wordcraft-engine", "wordcraft-fonts", "wordcraft-formats", "wordcraft-geom", "wordcraft-layout", "wordcraft-mcp", "wordcraft-pdf", "wordcraft-render", "wordcraft-zotero"]
 tracked = ["egui", "eframe", "wordcraft-ui-egui"]
 unset_env = ["CARGO_INCREMENTAL", "WORDCRAFT_REQUIRE_WINRES", "CRAFT_FONTS_REQUIRED", "CRAFT_I18N_REQUIRED", "CRAFT_PROOF_EMBED"]
 run_slots = 3
@@ -46,6 +46,12 @@ wordcraft-mcp = { path = "crates/mcp" }
 wordcraft-zotero = { path = "crates/zotero" }
 wordcraft-control-key = { path = "crates/control-key" }
 wordcraft-ui-egui = { path = "crates/ui-egui" }
+wordcraft-coauthor = { path = "crates/coauthor" }
+wordcraft-live-seat = { path = "crates/live-seat" }
+# ShareCraft's live-room crates. One revision for all three: move them together.
+collab-core = { git = "https://github.com/ThineCraft/ShareCraft", rev = "5e3165a3f843927b7fd6d0b3f13a19effedc9f36" }
+collab-live = { git = "https://github.com/ThineCraft/ShareCraft", rev = "5e3165a3f843927b7fd6d0b3f13a19effedc9f36" }
+protocol = { git = "https://github.com/ThineCraft/ShareCraft", rev = "5e3165a3f843927b7fd6d0b3f13a19effedc9f36" }
 wordcraft-validate = { path = "crates/validate" }
 craft-codepage = { git = "https://github.com/storytold/craft-libs", rev = "823197fcff9ec689f6e09abca9d6976f64f06f84", version = "=0.1.0" }
 craft = { git = "https://github.com/storytold/craft-libs", rev = "823197fcff9ec689f6e09abca9d6976f64f06f84", version = "=0.1.0", default-features = false }

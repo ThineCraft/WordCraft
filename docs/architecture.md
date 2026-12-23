@@ -32,6 +32,7 @@ crate name links to its source tree.
 | L4 | [`engine`](../crates/engine/src) | 72,851 | `Session` and editing state; command registry in `cmd/`; file dispatch in `io`; catalog, keymap, recovery, ribbon model, speech and view state |
 | L5 | [`mcp`](../crates/mcp/src) | 1,822 | MCP server exposing commands as tools; headless or bridged to the running app |
 | L5 | [`zotero`](../crates/zotero/src) | 2,372 | Zotero word-processor integration protocol answered against a `Session` |
+| L5 | [`coauthor`](../crates/coauthor/src) | 479 | Live co-authoring: block identities, holds and the session data a checkpoint carries for editors |
 | L6 | [`ui-egui`](../crates/ui-egui/src) | 81,759 | Front end: ribbon, keytips, mini-toolbar, Backstage, canvas, rulers, panes, dialogs, i18n, themes, control channel and headless `ui_shot` example |
 | apps | [`wordcraft`](../apps/wordcraft/src) | 3,740 | Desktop app (eframe + wgpu; logging, window geometry and file associations) |
 | apps | [`wordcraft-cli`](../apps/wordcraft-cli/src) | 1,901 | `convert`, `text`, `inspect`, `run`, `commands`, `parity`, `mcp` and `zotero` |
@@ -42,7 +43,7 @@ crate name links to its source tree.
 
 - Every workspace crate must be listed in `TABLE` (`apps`, `xtask` and `testkit` are exempt or special-cased).
 - `Standalone` L0 crates (`control-key`, `validate`) may not depend on any workspace crate.
-- Normal, dev and build dependencies between layered crates must point strictly to lower layers, except the explicit intra-layer orderings (`doc` → `fonts` in L1, `docx` → `formats` in L2).
+- Normal, dev and build dependencies between layered crates must point strictly to lower layers, except the explicit intra-layer orderings (`doc` → `fonts` in L1, `docx` → `formats` in L2, `ui-egui` → `live-seat` in L6).
 - `testkit` may only be used as a dev-dependency, and itself may not depend on L6 crates.
 - Crates below L6 (`ui-egui`) may not depend on UI toolkit or windowing crates (`egui`, `eframe`, `winit`, `egui_kittest`, `rfd`, `bevy*`, `craft-ui`, `craft-ui-test-kit`, `craft-window`, `craft-update`).
 

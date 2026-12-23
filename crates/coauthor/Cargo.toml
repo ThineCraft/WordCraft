@@ -1,0 +1,23 @@
+[package]
+name = "wordcraft-coauthor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "WordCraft live co-authoring: block identities, holds and the data a checkpoint carries for editors"
+
+[lints]
+workspace = true
+
+[dependencies]
+wordcraft-doc = { workspace = true }
+wordcraft-docx = { workspace = true }
+wordcraft-engine = { workspace = true }
+collab-core = { workspace = true }
+collab-live = { workspace = true }
+protocol = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+chrono = { workspace = true }
+log = { workspace = true }
