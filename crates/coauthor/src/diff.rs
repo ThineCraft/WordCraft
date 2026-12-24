@@ -26,6 +26,11 @@ pub struct Change {
     pub doc_parts: Vec<DocPartKind>,
     pub revisions_changed: bool,
     pub media_added: Vec<String>,
+    /// Blocks that go with something else: those nested in a replaced or removed table, and
+    /// those of a removed part.
+    pub enclosed: BTreeSet<BlockId>,
+    /// Whether a removed block or a removed part held a table.
+    pub table_removed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -79,20 +84,21 @@ impl Change {
         *self == Change::default()
     }
 
-    /// The existing blocks an operation replaces or removes. Blocks nested in a replaced or
-    /// removed table, and the blocks of a removed part, are not listed.
+    /// The existing blocks the change replaces or removes, with those nested in them and those
+    /// of removed parts.
     pub fn touched(&self) -> BTreeSet<BlockId> {
         self.ops()
             .filter_map(|op| match op {
                 BlockOp::Replace { id, .. } | BlockOp::Remove { id } => Some(*id),
                 BlockOp::Insert { .. } => None,
             })
+            .chain(self.enclosed.iter().copied())
             .collect()
     }
 
-    /// Whether a table is replaced whole (rows, cells or their properties changed).
+    /// Whether a table is replaced whole (rows, cells or their properties changed) or removed.
     pub fn touches_table_structure(&self) -> bool {
-        self.ops().any(|op| matches!(op, BlockOp::Replace { table_structure: true, .. }))
+        self.table_removed || self.ops().any(|op| matches!(op, BlockOp::Replace { table_structure: true, .. }))
     }
 
     fn ops(&self) -> impl Iterator<Item = &BlockOp> {
@@ -129,8 +135,11 @@ pub fn find_changes(before: &Document, after: &Document, ids: &DocIds) -> (Chang
             None => finder.change.parts_created.push(*id),
         }
     }
+    for (id, old) in before.parts.iter().filter(|(id, _)| !after.parts.contains_key(id)) {
+        finder.change.parts_removed.push(*id);
+        finder.enclose(Container::Part(*id), &old.blocks, 0);
+    }
     let mut change = finder.change;
-    change.parts_removed = before.parts.keys().filter(|id| !after.parts.contains_key(id)).copied().collect();
     change.comments_changed = after.comments.iter().filter(|(id, c)| before.comments.get(id) != Some(c)).map(|(id, _)| *id).collect();
     change.comments_removed = before.comments.keys().filter(|id| !after.comments.contains_key(id)).copied().collect();
     change.media_added = after.media.keys().filter(|key| !before.media.contains_key(*key)).cloned().collect();
@@ -194,6 +203,15 @@ fn renumber(value: &mut Value, map: &[u32]) {
     }
 }
 
+/// A block's content as a key, with its tracked changes numbered by `map`.
+fn content(block: &Block, map: Option<&[u32]>) -> Option<String> {
+    let mut value = serde_json::to_value(block).ok()?;
+    if let Some(map) = map {
+        renumber(&mut value, map);
+    }
+    Some(value.to_string())
+}
+
 /// A table without the blocks in its cells.
 fn shell(table: &Table) -> Block {
     let mut table = table.clone();
@@ -206,9 +224,17 @@ fn shell(table: &Table) -> Block {
 /// Pairs `(i, j)` with `old[i]` and `new[j]` the same allocation, as many as keep both in order.
 fn anchors(old: &[Arc<Block>], new: &[Arc<Block>]) -> Vec<(usize, usize)> {
     let at: HashMap<*const Block, usize> = new.iter().enumerate().map(|(j, b)| (Arc::as_ptr(b), j)).collect();
-    let found: Vec<(usize, usize)> = old.iter().enumerate().filter_map(|(i, b)| Some((i, *at.get(&Arc::as_ptr(b))?))).collect();
-    // The longest run of `found` with rising `j`, so that one moved block doesn't unanchor the
-    // blocks it moved past. `tails[n]` ends the best run of length n + 1.
+    longest_run(&old.iter().enumerate().filter_map(|(i, b)| Some((i, *at.get(&Arc::as_ptr(b))?))).collect::<Vec<_>>())
+}
+
+/// The most places of equal content one block is tried against, so that a run of identical
+/// blocks (empty paragraphs) costs a multiple of its length, not its square.
+const MAX_EQUAL_PLACES: usize = 8;
+
+/// The longest run of `found` with rising `i` and `j`, so that one moved block doesn't unanchor
+/// the blocks it moved past. `found` is in rising `i`, and falling `j` among equal `i`.
+fn longest_run(found: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    // `tails[n]` ends the best run of length n + 1.
     let mut tails: Vec<usize> = Vec::new();
     let mut back: Vec<Option<usize>> = Vec::with_capacity(found.len());
     for (k, &(_, j)) in found.iter().enumerate() {
@@ -269,6 +295,64 @@ impl Finder<'_> {
             })
     }
 
+    /// Adds the blocks of a list that goes as a whole, and everything nested in them.
+    fn enclose(&mut self, container: Container, blocks: &Blocks, depth: usize) {
+        for (i, block) in (0u32..).zip(blocks) {
+            let Some(id) = self.ids.id_at(&container, i) else { continue };
+            self.change.enclosed.insert(id);
+            if let Block::Table(table) = &**block {
+                self.change.table_removed = true;
+                self.enclose_cells(id, table, depth);
+            }
+        }
+    }
+
+    fn enclose_cells(&mut self, id: BlockId, table: &Table, depth: usize) {
+        if depth >= PARA_WALK_DEPTH {
+            return;
+        }
+        for (row, r) in (0u32..).zip(&table.rows) {
+            for (cell, c) in (0u32..).zip(&r.cells) {
+                // Not `enclose`: a table nested in a replaced one is not a removed table.
+                let container = Container::Cell { table: id, row, cell };
+                for (i, block) in (0u32..).zip(&c.blocks) {
+                    let Some(inner) = self.ids.id_at(&container, i) else { continue };
+                    self.change.enclosed.insert(inner);
+                    if let Block::Table(table) = &**block {
+                        self.enclose_cells(inner, table, depth + 1);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Within a gap between shared blocks, the pairs of equal content: a command that rebuilds
+    /// every block (Accept All) leaves most of them as they were.
+    fn equal_anchors(&mut self, old: &[Arc<Block>], new: &[Arc<Block>]) -> Vec<(usize, usize)> {
+        // One block against one, the usual keystroke, has nothing to choose between.
+        if old.is_empty() || new.is_empty() || (old.len() == 1 && new.len() == 1) {
+            return Vec::new();
+        }
+        let mut places: HashMap<String, Vec<usize>> = HashMap::new();
+        for (j, block) in new.iter().enumerate() {
+            if let Some(key) = content(block, self.renumbered.as_deref()) {
+                places.entry(key).or_default().push(j);
+            }
+        }
+        let mut found = Vec::new();
+        for (i, block) in old.iter().enumerate() {
+            let Some(at) = content(block, None).and_then(|key| places.get(&key)) else { continue };
+            // Where this block would be if blocks were only added, or only removed, before it.
+            let lowest = (i + new.len()).saturating_sub(old.len()).min(i);
+            let from = at.partition_point(|&j| j < lowest).min(at.len().saturating_sub(MAX_EQUAL_PLACES));
+            found.extend(at.iter().skip(from).take(MAX_EQUAL_PLACES).rev().map(|&j| (i, j)));
+        }
+        let run = longest_run(&found);
+        // Each is a block found to be as it was; the rest are compared in pairs.
+        self.stats.value_compares += run.len();
+        run
+    }
+
     fn container(&mut self, container: Container, before: &Blocks, after: &Blocks, depth: usize) {
         let prefix = before.iter().zip(after).take_while(|(a, b)| self.same_block(a, b)).count();
         let (old, new) = (before.get(prefix..).unwrap_or_default(), after.get(prefix..).unwrap_or_default());
@@ -289,6 +373,15 @@ impl Finder<'_> {
         self.stats.pointer_checks += old.len();
         let mut anchors = anchors(old, new);
         anchors.push((old.len(), new.len()));
+        let (mut i, mut j) = (0, 0);
+        let mut by_content = Vec::new();
+        for &(i_end, j_end) in &anchors {
+            let found = self.equal_anchors(old.get(i..i_end).unwrap_or_default(), new.get(j..j_end).unwrap_or_default());
+            by_content.extend(found.into_iter().map(|(a, b)| (i + a, j + b)));
+            (i, j) = (i_end + 1, j_end + 1);
+        }
+        anchors.extend(by_content);
+        anchors.sort_unstable();
         let mut ops = Vec::new();
         let mut previous = prefix.checked_sub(1).and_then(id_at);
         let (mut i, mut j) = (0, 0);
@@ -304,7 +397,14 @@ impl Finder<'_> {
             if !added.is_empty() {
                 ops.push(BlockOp::Insert { after: previous, blocks: added });
             }
-            ops.extend((i + paired..i_end).filter_map(|k| id_at(prefix + k)).map(|id| BlockOp::Remove { id }));
+            for (k, block) in old.iter().enumerate().take(i_end).skip(i + paired) {
+                let Some(id) = id_at(prefix + k) else { continue };
+                if let Block::Table(table) = &**block {
+                    self.change.table_removed = true;
+                    self.enclose_cells(id, table, depth);
+                }
+                ops.push(BlockOp::Remove { id });
+            }
             if i_end < old.len() {
                 previous = id_at(prefix + i_end);
             }
@@ -330,6 +430,9 @@ impl Finder<'_> {
         self.stats.value_compares += 1;
         if !self.equal(old, new) {
             let table_structure = old.as_table().is_some() || new.as_table().is_some();
+            if let Block::Table(table) = &**old {
+                self.enclose_cells(id, table, depth);
+            }
             ops.push(BlockOp::Replace { id, block: new.clone(), table_structure });
         }
     }

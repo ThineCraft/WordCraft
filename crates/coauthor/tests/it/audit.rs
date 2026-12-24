@@ -21,7 +21,12 @@ const TABLE: &[(&str, &str)] = &[("insert.table", r#"{"rows": 3, "cols": 3}"#)];
 const ROW: &[(&str, &str)] = &[("insert.table", r#"{"rows": 3, "cols": 3}"#), ("table.selectRow", "{}")];
 const STALE_CONTENTS: &[(&str, &str)] = &[("references.toc", "{}"), ("para.style", r#"{"style": "Heading1"}"#)];
 
+const TRACKED_SPLIT: &[(&str, &str)] = &[("review.trackChanges", "{}"), ("text.newParagraph", "{}")];
+const TRACKED_REMOVAL: &[(&str, &str)] = &[("review.trackChanges", "{}"), ("select.paragraph", "{}"), ("text.delete", "{}")];
+
 const SCRIPTED: &[Scripted] = &[
+    (TRACKED_SPLIT, "review.rejectAll", "{}"),
+    (TRACKED_REMOVAL, "review.acceptAll", "{}"),
     (&[], "text.insert", r#"{"text": "typed"}"#),
     (&[], "text.insert", r#"{"text": "one\ntwo\nthree", "paragraphs": true}"#),
     (&[], "text.newParagraph", "{}"),
@@ -298,6 +303,24 @@ impl Audit {
                     });
                     let old = renumbered(&old.unwrap(), &before.revisions, &s.doc.revisions);
                     assert!(old != **block, "{what}: a block is replaced by itself");
+                    // Nor by what a neighbour that also goes held: identities that slid along.
+                    for near in [index.checked_sub(1), index.checked_add(1)].into_iter().flatten() {
+                        let goes = ids.id_at(&at, near).is_some_and(|id| {
+                            c.ops.iter().any(|o| matches!(o, BlockOp::Replace { id: n, .. } | BlockOp::Remove { id: n } if *n == id))
+                        });
+                        if !goes {
+                            continue;
+                        }
+                        let mut list = before.clone();
+                        let mut neighbour = None;
+                        for_each_list(&mut list, &ids, &mut |container, blocks| {
+                            if container == at {
+                                neighbour = blocks.get(near as usize).cloned();
+                            }
+                        });
+                        let neighbour = renumbered(&neighbour.unwrap(), &before.revisions, &s.doc.revisions);
+                        assert!(neighbour != **block, "{what}: a block takes the content of its neighbour");
+                    }
                 }
             }
         }

@@ -276,3 +276,70 @@ fn keystroke_cost_does_not_grow_with_document_length() {
     assert_eq!(compares[0], compares[1]);
     assert!(compares[1] <= 2, "{compares:?}");
 }
+
+/// Eight paragraphs, then Track Changes on and `edit` made in the second one.
+fn tracked(edit: impl FnOnce(&mut Session)) -> Session {
+    let mut d = Document::new();
+    d.body = (0..8).map(|n| para(&format!("paragraph number {n}"))).collect();
+    let mut s = Session::new(d);
+    run(&mut s, "review.trackChanges", json!({}));
+    edit(&mut s);
+    s
+}
+
+#[test]
+fn reject_all_after_a_tracked_split_names_only_the_split_paragraph() {
+    let mut s = tracked(|s| {
+        caret(s, 1, 4);
+        run(s, "text.newParagraph", json!({}));
+    });
+    let (change, _, ids) = changes(&mut s, |s| run(s, "review.rejectAll", json!({})));
+    assert_eq!(s.doc.body.len(), 8);
+    assert_eq!(change.touched().into_iter().collect::<Vec<_>>(), [id(&ids, 1), id(&ids, 2)], "{change:?}");
+    assert_eq!(body_ops(&change)[1], BlockOp::Remove { id: id(&ids, 2) });
+}
+
+#[test]
+fn accept_all_after_a_tracked_deletion_is_one_removal() {
+    let mut s = tracked(|s| {
+        select(s, Pos::body(1, 0), Pos::body(2, 0));
+        run(s, "text.delete", json!({}));
+    });
+    let (change, _, ids) = changes(&mut s, |s| run(s, "review.acceptAll", json!({})));
+    assert_eq!(s.doc.body.len(), 7);
+    assert_eq!(body_ops(&change), [BlockOp::Remove { id: id(&ids, 1) }]);
+}
+
+/// Every block identity of `ids` in a container `wanted` accepts.
+fn blocks_in(ids: &DocIds, wanted: impl Fn(Container) -> bool) -> Vec<BlockId> {
+    ids.blocks().filter(|(_, c)| wanted(*c)).map(|(id, _)| id).collect()
+}
+
+#[test]
+fn deleting_a_table_touches_its_cells() {
+    let mut s = Session::new(base());
+    s.sel = Selection::caret(Pos::new(StoryRef::Body, Path(vec![3, 0, 0, 0]), 0));
+    let (change, _, ids) = changes(&mut s, |s| run(s, "table.deleteTable", json!({})));
+    let cells = blocks_in(&ids, |c| matches!(c, Container::Cell { .. }));
+    assert_eq!(cells.len(), 4);
+    let touched = change.touched();
+    assert!(touched.contains(&id(&ids, 3)) && cells.iter().all(|c| touched.contains(c)), "{change:?}");
+    assert!(change.touches_table_structure());
+}
+
+#[test]
+fn removing_a_footnote_touches_its_paragraphs() {
+    let mut s = Session::new(base());
+    caret(&mut s, 1, 4);
+    run(&mut s, "references.footnote", json!({}));
+    let note = *s.doc.parts.keys().next().unwrap();
+    // The engine keeps the story of a deleted note mark, so the part is taken out directly.
+    let (change, _, ids) = changes(&mut s, |s| {
+        s.doc.parts.remove(&note);
+    });
+    assert_eq!(change.parts_removed, [note]);
+    let inside = blocks_in(&ids, |c| c == Container::Part(note));
+    assert!(!inside.is_empty());
+    assert_eq!(change.touched().into_iter().collect::<Vec<_>>(), inside, "{change:?}");
+    assert!(!change.touches_table_structure());
+}
