@@ -16,8 +16,9 @@ path = "src/main.rs"
 [dependencies]
 wordcraft-engine = { workspace = true }
 wordcraft-ui-egui = { workspace = true }
-# The Craft libraries through the facade (storytold/craft-libs): the host messages and bridge, the page command API,
-# browser files, clipboard and appearance, print, settings and the UI shell.
+# The Craft libraries through the facade (ThineCraft/craft-libs fixed-zip-host, which is 823197f plus the zip
+# host fix): the host messages and bridge, the page command API, browser files, clipboard and appearance, print,
+# settings and the UI shell.
 craft = { workspace = true, features = ["web-api", "web-host", "platform-browser", "platform-appearance", "platform-clipboard", "automation", "print", "settings", "ui", "window"] }
 egui = { workspace = true }
 log = { workspace = true }
