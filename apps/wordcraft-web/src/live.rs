@@ -15,8 +15,9 @@ use wasm_bindgen::{JsCast as _, JsValue};
 use wordcraft_engine::Session;
 use wordcraft_live_seat::{
     CrashNotes, LiveCore, LiveEditorMsg, LiveMsgError, LivePageMsg, LiveSeat, MAX_FRAME_BYTES, MAX_PEOPLE, PageBinaries, Refused, accepts_message,
-    check_base_sizes, check_media_size, is_live_type, is_media_type, parse_page_msg,
+    check_base_sizes, check_media_size, is_live_type, is_media_type, link_app, parse_page_msg,
 };
+use wordcraft_ui_egui::WordApp;
 use wordcraft_ui_egui::live::{LiveLink, LiveRefusal, OtherPlace, ShownNotice, refusal_text};
 
 /// The longest message `type` read; anything longer is not a live message.
@@ -99,13 +100,12 @@ impl LiveHost {
     }
 
     /// Once per frame, before the app runs: handles what waited while the app held the seat, and
-    /// gives the app the link while a live session runs.
-    pub fn before_frame(&self, live: &mut Option<Box<dyn LiveLink>>) {
+    /// gives the app the link while a live session runs, or a closed room's last notices.
+    pub fn before_frame(&self, app: &mut WordApp) {
         let out = self.shared.core.drain(now_ms());
         self.post_all(&out);
-        let active = self.seat().try_borrow().is_ok_and(|seat| seat.is_active());
-        if active != live.is_some() {
-            *live = active.then(|| Box::new(WebLink(self.clone())) as Box<dyn LiveLink>);
+        if let Ok(mut seat) = self.seat().try_borrow_mut() {
+            link_app(&mut seat, app, || Box::new(WebLink(self.clone())));
         }
     }
 

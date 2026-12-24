@@ -39,9 +39,25 @@ struct Bar {
 }
 
 struct Caret {
+    participant: u32,
+    name: String,
     line: [Pos2; 2],
     initials: String,
     colour: Color32,
+}
+
+impl Caret {
+    /// The caret with the flag that carries its initials: what is pointed at.
+    fn rect(&self) -> Rect {
+        let [top, end] = self.line;
+        let caret = Rect::from_two_pos(top, end).expand(GAP);
+        if self.initials.is_empty() { caret } else { caret.union(self.flag()) }
+    }
+
+    fn flag(&self) -> Rect {
+        let [top, _] = self.line;
+        Rect::from_min_size(pos2(top.x, top.y - CHIP.y), CHIP)
+    }
 }
 
 /// Draws the others on the visible pages of `body`, over `paper`.
@@ -64,25 +80,28 @@ pub(crate) fn show(app: &WordApp, ui: &mut Ui, layout: &DocLayout, body: &PageBo
         // Turned text has the caret lying across the page.
         let end =
             if caret.width > 0.0 { to_screen(page, caret.x + caret.width, caret.top) } else { to_screen(page, caret.x, caret.top + caret.height) };
-        carets.push(Caret { line: [top, end], initials: other.initials.clone(), colour });
+        carets.push(Caret { participant: other.participant, name: other.name.clone(), line: [top, end], initials: other.initials.clone(), colour });
     }
-    if !selected.is_empty() || !carets.is_empty() {
-        LiveMarks { common: Common::new(), selected: &selected, carets: &carets, paper }.show_at(ui, body.rect);
+    if !selected.is_empty() {
+        LiveMarks { common: Common::new(), selected: &selected }.show_at(ui, body.rect);
+    }
+    for caret in &carets {
+        let name = person(&caret.name);
+        let response = LiveCaret { common: Common::new(), caret, paper }
+            .id_salt(("live.caret", caret.participant))
+            .label(cursor_label(&caret.initials, &caret.name))
+            .description(name.clone())
+            .show_at(ui, caret.rect());
+        hover_name(ui, &response, name);
     }
     for bar in bars(&others, layout, body.pages, paper) {
-        let label = editing_label(&bar.name);
-        let name = if bar.name.is_empty() { tl!("Someone else").to_string() } else { bar.name.clone() };
+        let name = person(&bar.name);
         let response = LiveBar { common: Common::new(), initials: &bar.initials, colour: bar.colour, paper }
             .id_salt(("live.bar", bar.participant, bar.page, bar.hold))
-            .label(label)
+            .label(bar_label(&bar.initials, &bar.name))
             .description(name.clone())
             .show_at(ui, bar.rect);
-        // The page's tool host takes the pointer over the whole page, margins included, so the
-        // bar's own hover never fires: its tooltip goes by where the pointer is.
-        let over = response.interact_rect;
-        let pointer = ui.input(|i| i.pointer.hover_pos()).filter(|p| over.contains(*p) && ui.ctx().layer_id_at(*p) == Some(ui.layer_id()));
-        let pressed = ui.input(|i| i.pointer.any_down());
-        tooltip::at_pointer(ui, response.id, Some(&Tooltip::from(name)), pointer, pressed);
+        hover_name(ui, &response, name);
     }
     show_tip(app, ui, layout, body);
 }
@@ -94,6 +113,40 @@ pub(crate) fn editing_label(name: &str) -> String {
     } else {
         crate::i18n::fmt(tl!("{name} is editing this paragraph"), &[("name", name)])
     }
+}
+
+fn person(name: &str) -> String {
+    if name.is_empty() { tl!("Someone else").to_string() } else { name.to_string() }
+}
+
+/// A margin bar's name: it starts with the initials the bar shows.
+fn bar_label(initials: &str, name: &str) -> String {
+    if initials.is_empty() || name.is_empty() {
+        editing_label(name)
+    } else {
+        crate::i18n::fmt(tl!("{initials}: {name} is editing this paragraph"), &[("initials", initials), ("name", name)])
+    }
+}
+
+/// A remote caret's name: it starts with the initials its flag shows.
+fn cursor_label(initials: &str, name: &str) -> String {
+    if name.is_empty() {
+        tl!("Someone else's cursor").to_string()
+    } else if initials.is_empty() {
+        crate::i18n::fmt(tl!("{name}'s cursor"), &[("name", name)])
+    } else {
+        crate::i18n::fmt(tl!("{initials}: {name}'s cursor"), &[("initials", initials), ("name", name)])
+    }
+}
+
+/// Shows `name` while the pointer rests on a mark. The page's tool host takes the pointer over
+/// the whole page, margins included, so a mark's own hover never fires: its tooltip goes by
+/// where the pointer is.
+fn hover_name(ui: &Ui, mark: &Response, name: String) {
+    let over = mark.interact_rect;
+    let pointer = ui.input(|i| i.pointer.hover_pos()).filter(|p| over.contains(*p) && ui.ctx().layer_id_at(*p) == Some(ui.layer_id()));
+    let pressed = ui.input(|i| i.pointer.any_down());
+    tooltip::at_pointer(ui, mark.id, Some(&Tooltip::from(name)), pointer, pressed);
 }
 
 fn to_screen(page: &PlacedPage, x: f32, y: f32) -> Pos2 {
@@ -177,15 +230,13 @@ struct LiveStyle {
     metrics: Metrics,
 }
 
-/// Others' selections and carets. Display only, and unnamed: the margin bars name people.
+/// Others' selections. Display only, and unnamed: each one's caret names them.
 #[derive(craft::ui::contract::Component, craft::ui::contract::Props)]
 #[component(canvas_control)]
 struct LiveMarks<'a> {
     #[common]
     common: Common,
     selected: &'a [(Rect, Color32)],
-    carets: &'a [Caret],
-    paper: Color32,
 }
 
 impl Component for LiveMarks<'_> {
@@ -214,13 +265,49 @@ impl Component for LiveMarks<'_> {
         for &(rect, colour) in self.selected {
             ui.draw().data_fill(&PaintShape::Rect(rect, CornerRadius::ZERO), DataColor::new(colour.gamma_multiply(0.25)));
         }
-        for caret in self.carets {
-            ui.draw().stroke(&PaintShape::Path(caret.line.to_vec()), StrokeWidth::Medium, DataColor::new(caret.colour));
-            if !caret.initials.is_empty() {
-                let [top, _] = caret.line;
-                let flag = Rect::from_min_size(pos2(top.x, top.y - CHIP.y), CHIP);
-                chip(ui, flag, &caret.initials, caret.colour, self.paper);
-            }
+    }
+
+    fn finish(self, cx: Cx<'_, Self>) -> Response {
+        cx.response.clone()
+    }
+}
+
+/// One other person's caret with their initials: named as theirs, with the name on hover.
+#[derive(craft::ui::contract::Component, craft::ui::contract::Props)]
+#[component(canvas_control)]
+struct LiveCaret<'a> {
+    #[common]
+    common: Common,
+    caret: &'a Caret,
+    paper: Color32,
+}
+
+impl Component for LiveCaret<'_> {
+    const ROLE: Role = Role::GRAPHICS_OBJECT;
+    const INPUT: Input = Input::Display;
+    const PARTS: bool = false;
+    const STOPS: bool = false;
+    const OVERLAYS: bool = false;
+    type Style = LiveStyle;
+    type Output = Response;
+
+    fn style(_: &StyleCx<'_>, _: LiveCaretStyleKey) -> LiveStyle {
+        LiveStyle { metrics: Metrics::new() }
+    }
+
+    fn measure(&mut self, _: &MeasureCx<'_, Self>) -> egui::Vec2 {
+        egui::Vec2::ZERO
+    }
+
+    fn sense(&self) -> Sense {
+        Sense::empty()
+    }
+
+    fn paint(&mut self, ui: &mut PaintUi<'_>, _: &Cx<'_, Self>) {
+        let caret = self.caret;
+        ui.draw().stroke(&PaintShape::Path(caret.line.to_vec()), StrokeWidth::Medium, DataColor::new(caret.colour));
+        if !caret.initials.is_empty() {
+            chip(ui, caret.flag(), &caret.initials, caret.colour, self.paper);
         }
     }
 
@@ -229,7 +316,7 @@ impl Component for LiveMarks<'_> {
     }
 }
 
-/// One margin bar: named "Name is editing this paragraph", with the name on hover.
+/// One margin bar: named "Name is editing this paragraph" after its initials, with the name on hover.
 #[derive(craft::ui::contract::Component, craft::ui::contract::Props)]
 #[component(canvas_control)]
 struct LiveBar<'a> {

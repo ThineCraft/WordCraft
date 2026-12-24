@@ -14,9 +14,10 @@ use wordcraft_engine::{Selection, Session};
 use wordcraft_live_seat::{
     CRASH_NOTE_PREFIX, CrashNotes, LiveCore, LiveEditorMsg, LiveMsgError, LivePageMsg, LiveSeat, MAX_BASE_BYTES, MAX_DOCUMENT_ID_CHARS,
     MAX_FRAME_BYTES, MAX_MEDIA_BYTES, MAX_NAME_CHARS, MAX_PEOPLE, MAX_QUEUED_BYTES, PageBase, PageBinaries, PagePerson, PageQueue, accepts_message,
-    check_base_sizes, is_live_type, parse_page_msg,
+    check_base_sizes, is_live_type, link_app, parse_page_msg,
 };
 use wordcraft_ui_egui::live::{LiveRefusal, ShownNotice, refusal_text};
+use wordcraft_ui_egui::{Services, WordApp};
 
 const DOCUMENT: &str = "doc-1";
 /// The server's clock for ordered entries.
@@ -704,4 +705,24 @@ fn carets_travel_as_presence_and_show_the_others() {
     ben.handle(relayed(json!(note)), 500);
     ben.handle(LivePageMsg::Closed, 600);
     assert!(ben.others().is_empty(), "carets are not shown while the connection is down");
+}
+
+#[test]
+fn a_stopped_room_hands_its_last_notices_to_the_app() {
+    let (mut bob, _) = opened(Arc::default(), 10);
+    let mut session = Session::new(Document::new());
+    join_live(&mut bob, &mut session, 3, 10);
+    session.sel = Selection::caret(Pos::body(0, 0));
+    bob.submit(&mut session, "text.insert", &json!({"text":"sent "}), 20).unwrap();
+    // Typed within the same half second, so it waits to be sent.
+    bob.submit(&mut session, "text.insert", &json!({"text":"unsent "}), 21).unwrap();
+    bob.handle(LivePageMsg::Closed, 30);
+    bob.handle(LivePageMsg::Stop, 40);
+    assert!(!bob.is_active());
+
+    let mut app = WordApp::new(Session::new(Document::new()), Services::default());
+    link_app(&mut bob, &mut app, || unreachable!("a stopped room gives no link"));
+    let unsent = |notice: &ShownNotice| matches!(notice, ShownNotice::NotKept { text } if text.contains("unsent "));
+    assert!(app.live.is_none());
+    assert!(app.waiting_live_notices().iter().any(unsent), "the app has the lost text: {}", app.waiting_live_notices().len());
 }

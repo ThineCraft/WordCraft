@@ -60,7 +60,8 @@ use wordcraft_coauthor::{
     TYPING_SEND_MS, TicketAnswer, WORDCRAFT_LIVE_FORMAT, WordCoauthor, WordLiveError,
 };
 use wordcraft_engine::Session;
-use wordcraft_ui_egui::live::{CheckpointProblem, LiveRefusal, OtherPlace, ShownNotice};
+use wordcraft_ui_egui::WordApp;
+use wordcraft_ui_egui::live::{CheckpointProblem, LiveLink, LiveRefusal, OtherPlace, ShownNotice};
 
 /// The largest server frame taken from the page.
 pub const MAX_FRAME_BYTES: usize = 2 << 20;
@@ -1319,5 +1320,18 @@ fn message_name(message: &LivePageMsg) -> &'static str {
         LivePageMsg::Media { .. } => "media",
         LivePageMsg::MediaStored { .. } => "media-stored",
         LivePageMsg::Stop => "stop",
+    }
+}
+
+/// Once per frame, before the app runs: the app has the link while a live session runs. With no
+/// session the seat's notices are handed over first, as no link is left to ask for them: a
+/// stopped room's last ones can carry the person's unsent text.
+pub fn link_app(seat: &mut LiveSeat, app: &mut WordApp, link: impl FnOnce() -> Box<dyn LiveLink>) {
+    let active = seat.is_active();
+    if !active {
+        app.queue_live_notices(seat.take_shown());
+    }
+    if active != app.live.is_some() {
+        app.live = active.then(link);
     }
 }

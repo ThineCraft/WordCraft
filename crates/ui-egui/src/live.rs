@@ -46,7 +46,7 @@ pub trait LiveLink {
 }
 
 /// Another person in the room.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct OtherPlace {
     pub participant: u32,
     /// Empty when the page has not named them.
@@ -57,6 +57,13 @@ pub struct OtherPlace {
     pub anchor: Option<Pos>,
     /// The paragraphs and tables they are editing, by where each starts.
     pub holds: Vec<(StoryRef, Path)>,
+}
+
+/// Debug says nothing of who the person is or where.
+impl std::fmt::Debug for OtherPlace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OtherPlace")
+    }
 }
 
 /// Why a copy of the room could not be kept here.
@@ -282,6 +289,8 @@ pub(crate) struct LiveUi {
     held: Option<(String, f64)>,
     /// Text the person lost, waiting to be copied: what happened, and the text.
     lost: Option<(String, String)>,
+    /// Notices of a room that has closed, to show on the next frame: no link is left to ask.
+    waiting: Vec<ShownNotice>,
 }
 
 impl LiveUi {
@@ -343,14 +352,26 @@ pub(crate) fn goes_to_room(session: &Session, id: &str) -> bool {
 pub(crate) const VIEW_ONLY: &str = "You can only view this document while editing together.";
 
 impl crate::WordApp {
+    /// Takes the notices of a room that has no link any more, to show on the next frame.
+    pub fn queue_live_notices(&mut self, notices: Vec<ShownNotice>) {
+        self.live_ui.waiting.extend(notices);
+    }
+
+    /// The notices queued by [`Self::queue_live_notices`] and not yet shown.
+    pub fn waiting_live_notices(&self) -> &[ShownNotice] {
+        &self.live_ui.waiting
+    }
+
     /// The live room's part of the frame: what the room changed comes into the session, what
     /// changed in it by other routes is shared, and the room's notices are shown.
     pub(crate) fn live_frame(&mut self, ctx: &egui::Context) {
-        let Some(link) = self.live.as_deref() else { return };
-        let wake = link.after_frame(&mut self.session);
-        let notices = link.take_notices();
-        if let Some(wake) = wake {
-            ctx.request_repaint_after(wake);
+        // A closed room's last notices, then the open one's.
+        let mut notices = std::mem::take(&mut self.live_ui.waiting);
+        if let Some(link) = self.live.as_deref() {
+            if let Some(wake) = link.after_frame(&mut self.session) {
+                ctx.request_repaint_after(wake);
+            }
+            notices.extend(link.take_notices());
         }
         let now = ctx.input(|i| i.time);
         let mut said = Vec::new();

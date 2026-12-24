@@ -232,7 +232,7 @@ impl eframe::App for WebShell {
         }
         // The live room's waiting page messages, and the app's link while a session runs.
         if let Some(live) = &self.live {
-            live.before_frame(&mut self.app.live);
+            live.before_frame(&mut self.app);
         }
         self.app.logic(ctx);
         if let Some(author) = &self.author {

@@ -240,7 +240,7 @@ fn stroked(h: &Harness<'_, WordApp>, colour: Color32) -> Vec<Rect> {
 fn margin_bar_shows_the_holders_initials_and_names_them() {
     let mut h = window(vec![ben(vec![(StoryRef::Body, Path(vec![1]))], None)], Vec::new());
     let (x, top, bottom) = on_screen(&mut h, Pos::body(1, 0));
-    let bar = h.get_by_label("Ben is editing this paragraph").rect();
+    let bar = h.get_by_label("BE: Ben is editing this paragraph").rect();
     assert!(bar.max.x < x, "in the left margin: {bar:?} against text at {x}");
     assert!(bar.min.y < bottom && bar.max.y > top, "beside its paragraph: {bar:?} against {top}..{bottom}");
     let initials = painted(&h).into_iter().any(|shape| matches!(shape, Shape::Text(t) if t.galley.job.text == "BE" && t.pos.x < x));
@@ -301,4 +301,44 @@ fn lost_race_offers_copy_my_text_which_fills_the_clipboard() {
     }
     assert_eq!(ClipboardHandle::of(&h.ctx).read_text().ok().flatten().as_deref(), Some("my own words"));
     assert!(h.query_by_role_and_label(Role::Button, "Copy my text").is_none(), "the offer goes once taken");
+}
+
+#[test]
+fn a_caret_without_a_held_paragraph_is_named_and_hovering_shows_who() {
+    let mut h = window(vec![ben(Vec::new(), Some(Pos::body(1, 2)))], Vec::new());
+    let (x, top, bottom) = on_screen(&mut h, Pos::body(1, 2));
+    let node = h.get_by_label("BE: Ben's cursor");
+    assert_eq!(node.accesskit_node().role(), Role::GraphicsObject);
+    let mark = node.rect();
+    assert!(mark.min.x <= x && mark.max.x >= x && mark.min.y < bottom && mark.max.y > top, "over the caret: {mark:?} at {x}, {top}..{bottom}");
+    assert!(h.query_by_label("Ben").is_none());
+    h.hover_at(mark.center());
+    for _ in 0..60 {
+        frame(&mut h);
+    }
+    assert!(h.query_by_label("Ben").is_some(), "hovering names them");
+}
+
+#[test]
+fn notices_left_by_a_closed_room_are_still_offered() {
+    let mut h = window(Vec::new(), Vec::new());
+    h.state_mut().live = None;
+    h.state_mut().queue_live_notices(vec![ShownNotice::NotKept { text: "my last words".into() }]);
+    for _ in 0..4 {
+        frame(&mut h);
+    }
+    h.get_by_role_and_label(Role::Button, "Copy my text").click();
+    for _ in 0..4 {
+        frame(&mut h);
+    }
+    assert_eq!(ClipboardHandle::of(&h.ctx).read_text().ok().flatten().as_deref(), Some("my last words"));
+}
+
+#[test]
+fn debug_output_of_another_person_names_nobody() {
+    let other = ben(vec![(StoryRef::Body, Path(vec![7]))], Some(Pos::body(1, 2)));
+    let shown = format!("{other:?}");
+    for private in ["Ben", "BE", "Body", "7", "Pos"] {
+        assert!(!shown.contains(private), "{private} in {shown}");
+    }
 }
