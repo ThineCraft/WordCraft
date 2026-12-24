@@ -17,7 +17,7 @@ use wordcraft_live_seat::{
     CrashNotes, LiveCore, LiveEditorMsg, LiveMsgError, LivePageMsg, LiveSeat, MAX_FRAME_BYTES, MAX_PEOPLE, PageBinaries, Refused, accepts_message,
     check_base_sizes, check_media_size, is_live_type, is_media_type, parse_page_msg,
 };
-use wordcraft_ui_egui::live::{LiveLink, OtherPlace, ShownNotice};
+use wordcraft_ui_egui::live::{LiveLink, LiveRefusal, OtherPlace, ShownNotice, refusal_text};
 
 /// The longest message `type` read; anything longer is not a live message.
 const MAX_TYPE_CHARS: u32 = 64;
@@ -143,7 +143,7 @@ struct WebLink(LiveHost);
 impl WebLink {
     fn local<T>(&self, call: impl FnOnce(&mut LiveSeat, u64) -> Result<(T, Vec<LiveEditorMsg>), Refused>) -> Result<T, String> {
         let result = {
-            let mut seat = self.0.seat().try_borrow_mut().map_err(|_| "the live session is busy".to_string())?;
+            let mut seat = self.0.seat().try_borrow_mut().map_err(|_| refusal_text(&LiveRefusal::Busy))?;
             call(&mut seat, now_ms())
         };
         match result {
@@ -154,7 +154,8 @@ impl WebLink {
             Err(refused) => {
                 // Frames the client's flush took go out with the refusal.
                 self.0.post_all(&refused.out);
-                Err(refused.error.to_string())
+                // Said in the interface language; a refusal's notice is shown beside it.
+                Err(refusal_text(&refused.refusal()))
             }
         }
     }

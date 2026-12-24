@@ -16,7 +16,7 @@ use wordcraft_live_seat::{
     MAX_FRAME_BYTES, MAX_MEDIA_BYTES, MAX_NAME_CHARS, MAX_PEOPLE, MAX_QUEUED_BYTES, PageBase, PageBinaries, PagePerson, PageQueue, accepts_message,
     check_base_sizes, is_live_type, parse_page_msg,
 };
-use wordcraft_ui_egui::live::ShownNotice;
+use wordcraft_ui_egui::live::{LiveRefusal, ShownNotice, refusal_text};
 
 const DOCUMENT: &str = "doc-1";
 /// The server's clock for ordered entries.
@@ -493,6 +493,35 @@ fn a_tick_flushes_the_draft_and_lets_go_when_idle() {
     assert!(entries(&idle).iter().any(|entry| matches!(entry, Entry::Release { .. })), "a tick lets go of an idle hold: {idle:?}");
 }
 
+/// While Bob holds a paragraph and keeps typing in it, a tick says he is still there every
+/// [`wordcraft_coauthor::KEEP_EVERY_MS`]; typing after the claim does not count as that.
+#[test]
+fn a_tick_flushes_the_draft_and_sends_keep() {
+    let (mut seat, client) = opened(Arc::default(), 10);
+    let mut session = Session::new(Document::new());
+    join_live(&mut seat, &mut session, 3, 10);
+    session.sel = Selection::caret(Pos::body(0, 0));
+    let claim_at = 100;
+    let (_, out) = seat.submit(&mut session, "text.insert", &json!({"text":"Bob "}), claim_at).unwrap();
+    let claims = ordered(&out, 3, &client, 1);
+    for frame in &claims {
+        seat.handle(LivePageMsg::Frame(frame.clone()), 150);
+    }
+    // Later typing in the held paragraph goes out without a claim.
+    let typed_at = claim_at + wordcraft_coauthor::KEEP_EVERY_MS / 2;
+    seat.submit(&mut session, "text.insert", &json!({"text":"types "}), typed_at).unwrap();
+    let flushed = seat.handle(LivePageMsg::Tick, typed_at + TYPING_SEND_MS);
+    assert!(entries(&flushed).iter().any(|entry| matches!(entry, Entry::Blocks(_))), "a tick sends the typing: {flushed:?}");
+    assert!(!entries(&flushed).iter().any(|entry| matches!(entry, Entry::Keep)), "too soon for a keep: {flushed:?}");
+    for frame in ordered(&flushed, 3, &client, 1 + claims.len() as u64) {
+        seat.handle(LivePageMsg::Frame(frame), typed_at + TYPING_SEND_MS + 1);
+    }
+    // Past the keep interval since the claim, still well inside the idle time since the typing.
+    let kept = seat.handle(LivePageMsg::Tick, claim_at + wordcraft_coauthor::KEEP_EVERY_MS + 100);
+    assert!(entries(&kept).iter().any(|entry| matches!(entry, Entry::Keep)), "a tick keeps the hold alive: {kept:?}");
+    assert!(!entries(&kept).iter().any(|entry| matches!(entry, Entry::Release { .. })), "and lets nothing go: {kept:?}");
+}
+
 #[test]
 fn stop_releases_holds_before_leaving() {
     let core = LiveCore::new(Arc::new(MemoryNotes::default()));
@@ -542,6 +571,12 @@ fn others_name_who_holds_what_and_held_paragraphs_refuse_with_their_name() {
     let refused = refused.expect_err("Ann's paragraph is hers");
     assert!(notices(&refused.out).is_empty(), "WordCraft shows the refusal itself; the page's banner is not told");
     assert!(bob.take_shown().contains(&ShownNotice::HeldBy { name: "Ann".into() }), "named as the page names her");
+    // The status line says it in the interface language, with no participant number or error dump.
+    assert_eq!(refused.refusal(), LiveRefusal::Refused);
+    let line = refusal_text(&refused.refusal());
+    assert!(!line.contains("HeldBy") && !line.chars().any(|c| c.is_ascii_digit()), "{line}");
+    let nothing = bob.undo(&mut session, 41).expect_err("Bob has done nothing");
+    assert_eq!(nothing.refusal(), LiveRefusal::NothingToUndo);
     assert!(text(&session, 1).starts_with("Ann "), "nothing changed");
 }
 
@@ -571,6 +606,7 @@ fn a_password_protected_base_stays_single_editor() {
     assert!(!out.iter().any(|message| matches!(message, LiveEditorMsg::Reset { .. })), "and not joined again: {out:?}");
     assert!(!seat.is_active(), "the session is the person's own");
     assert!(seat.take_shown().contains(&ShownNotice::Encrypted), "with a clear message");
+    assert!(notices(&out).iter().any(|notice| notice["kind"] == "encrypted"), "and the page is told why, to open it on its own: {out:?}");
     assert!(out.iter().any(|message| matches!(message, LiveEditorMsg::State { phase: "idle", .. })), "the page hears the seat stopped");
 }
 

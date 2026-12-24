@@ -56,11 +56,11 @@ use collab_live::client::{ClientError, Event, LiveConfig, LocalError, Phase, Sta
 use serde_json::{Value as Json, json};
 use sha2::{Digest, Sha256};
 use wordcraft_coauthor::{
-    CheckpointFailure, LiveBase, LiveNotice, MAX_SESSION_DATA_BYTES, MediaSource, TYPING_SEND_MS, TicketAnswer, WORDCRAFT_LIVE_FORMAT, WordCoauthor,
-    WordLiveError,
+    CheckpointFailure, HistoryError, LiveBase, LiveNotice, MAX_SESSION_DATA_BYTES, MediaSource, TYPING_SEND_MS, TicketAnswer, WORDCRAFT_LIVE_FORMAT,
+    WordCoauthor, WordLiveError,
 };
 use wordcraft_engine::Session;
-use wordcraft_ui_egui::live::{CheckpointProblem, OtherPlace, ShownNotice};
+use wordcraft_ui_egui::live::{CheckpointProblem, LiveRefusal, OtherPlace, ShownNotice};
 
 /// The largest server frame taken from the page.
 pub const MAX_FRAME_BYTES: usize = 2 << 20;
@@ -819,7 +819,8 @@ impl LiveSeat {
         if base.revision.is_some() && wordcraft_docx::is_encrypted(&base.bytes) {
             log::info!("live: the document has a password; it is not edited together");
             self.stop(now_ms, out);
-            out.push(LiveEditorMsg::Notice(json!({ "kind": "cannot_open" })));
+            // The page leaves live mode and opens it in its file session, with Save.
+            out.push(LiveEditorMsg::Notice(json!({ "kind": "encrypted" })));
             self.push_shown(ShownNotice::Encrypted);
             return;
         }
@@ -945,6 +946,25 @@ pub struct Refused {
 impl Refused {
     fn alone(error: WordLiveError) -> Self {
         Self { error, out: Vec::new() }
+    }
+
+    /// Why it was refused, as the status line tells it: never the error's own text.
+    pub fn refusal(&self) -> LiveRefusal {
+        match &self.error {
+            WordLiveError::Refused(_) => LiveRefusal::Refused,
+            WordLiveError::Local(LocalError::NotLive) => LiveRefusal::NotReady,
+            WordLiveError::Local(LocalError::ReadOnly) => LiveRefusal::ViewOnly,
+            WordLiveError::Local(LocalError::TooLarge) => LiveRefusal::TooLarge,
+            WordLiveError::History(HistoryError::NothingToUndo) => LiveRefusal::NothingToUndo,
+            WordLiveError::History(HistoryError::NothingToRedo) => LiveRefusal::NothingToRedo,
+            WordLiveError::History(HistoryError::Left { .. }) => LiveRefusal::UndoLeft,
+            WordLiveError::History(HistoryError::Waiting) => LiveRefusal::UndoWaiting,
+            WordLiveError::Command(error) => LiveRefusal::Command(error.to_string()),
+            WordLiveError::Local(LocalError::Crashed)
+            | WordLiveError::History(HistoryError::Failed(_))
+            | WordLiveError::Coauthor(_)
+            | WordLiveError::Client(_) => LiveRefusal::Failed,
+        }
     }
 }
 

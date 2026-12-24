@@ -161,6 +161,49 @@ impl std::fmt::Debug for ShownNotice {
     }
 }
 
+/// Why a change, Undo or Redo in a live room wasn't made, as the status line tells it. Data only,
+/// worded by [`refusal_text`]: no participant numbers or internal errors reach the person.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LiveRefusal {
+    /// The room refused it; the notice shown with it says why.
+    Refused,
+    /// The live session was in use by another call.
+    Busy,
+    /// The editor is still catching up with the room.
+    NotReady,
+    /// This tab may only view the document.
+    ViewOnly,
+    /// The change is too large to share.
+    TooLarge,
+    NothingToUndo,
+    NothingToRedo,
+    /// Others changed or hold everything the action did.
+    UndoLeft,
+    /// The last change is still being placed.
+    UndoWaiting,
+    /// Anything else that went wrong in the live session.
+    Failed,
+    /// The command itself failed, as it would outside a room, worded by the engine.
+    Command(String),
+}
+
+/// What a refusal says on the status line, in the interface language.
+pub fn refusal_text(refusal: &LiveRefusal) -> String {
+    match refusal {
+        LiveRefusal::Refused => tl!("Your change wasn't made while editing together.").to_string(),
+        LiveRefusal::Busy => tl!("The shared document is busy. Try again.").to_string(),
+        LiveRefusal::NotReady => tl!("The shared document is still loading, so your change wasn't made.").to_string(),
+        LiveRefusal::ViewOnly => tl!("You can only view this document.").to_string(),
+        LiveRefusal::TooLarge => tl!("That change is too large to share, so it wasn't made. Try a smaller one.").to_string(),
+        LiveRefusal::NothingToUndo => tl!("There is nothing of yours to undo.").to_string(),
+        LiveRefusal::NothingToRedo => tl!("There is nothing of yours to redo.").to_string(),
+        LiveRefusal::UndoLeft => tl!("Others have changed or are editing everything that action did.").to_string(),
+        LiveRefusal::UndoWaiting => tl!("Your last change is still being placed. Try again in a moment.").to_string(),
+        LiveRefusal::Failed => tl!("Your change couldn't be shared, so it wasn't made.").to_string(),
+        LiveRefusal::Command(text) => text.clone(),
+    }
+}
+
 /// What a notice says, in the interface language.
 pub fn notice_text(notice: &ShownNotice) -> String {
     let named = |name: &str, with: &'static str, without: &'static str| {
@@ -218,7 +261,7 @@ pub fn notice_text(notice: &ShownNotice) -> String {
             CheckpointProblem::Other => tl!("A copy of this document couldn't be kept here."),
         }
         .to_string(),
-        ShownNotice::Encrypted => tl!("This document has a password, so it can't be edited together. You are editing it on your own.").to_string(),
+        ShownNotice::Encrypted => tl!("This document has a password, so it is edited one person at a time. Reload the page to edit it.").to_string(),
     }
 }
 
