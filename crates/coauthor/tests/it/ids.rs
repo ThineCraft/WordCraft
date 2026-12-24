@@ -57,6 +57,33 @@ fn base_numbering_is_the_same_on_every_editor() {
     assert_eq!(DocIds::number_base(&one), DocIds::number_base(&two));
 }
 
+/// The base numbering is part of the shared format: the body in order, a table's cells row by
+/// row and depth first right after the table, then the parts by id.
+#[test]
+fn base_numbering_order_is_pinned() {
+    let mut inner = Table::new(1, 2, 100.0);
+    inner.rows[0].cells[0].blocks = vec![para("inner a")];
+    inner.rows[0].cells[1].blocks = vec![para("inner b")];
+    let mut outer = Table::new(1, 2, 300.0);
+    outer.rows[0].cells[0].blocks = vec![para("before"), Arc::new(Block::Table(inner)), para("after")];
+    outer.rows[0].cells[1].blocks = vec![para("right")];
+    let mut doc = Document::new();
+    doc.body = vec![para("zero"), Arc::new(Block::Table(outer)), para("last")];
+    let header = doc.add_part(PartKind::Header, vec![para("header")]);
+    let note = doc.add_part(PartKind::Footnote, vec![para("note"), para("more")]);
+    let ids = DocIds::number_base(&doc);
+    let base = |n| BlockId(0, n);
+    assert_eq!(ids.ids_in(&Container::Body), [base(0), base(1), base(8)]);
+    let cell = |table, cell| Container::Cell { table: base(table), row: 0, cell };
+    assert_eq!(ids.ids_in(&cell(1, 0)), [base(2), base(3), base(6)]);
+    assert_eq!(ids.ids_in(&cell(3, 0)), [base(4)]);
+    assert_eq!(ids.ids_in(&cell(3, 1)), [base(5)]);
+    assert_eq!(ids.ids_in(&cell(1, 1)), [base(7)]);
+    assert!(header < note);
+    assert_eq!(ids.ids_in(&Container::Part(header)), [base(9)]);
+    assert_eq!(ids.ids_in(&Container::Part(note)), [base(10), base(11)]);
+}
+
 #[test]
 fn every_story_and_cell_paragraph_has_an_identity() {
     let doc = rich();

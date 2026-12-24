@@ -32,6 +32,9 @@ pub struct DocIds {
     home: BTreeMap<BlockId, Container>,
     /// Parallel to [`Document::revisions`].
     revisions: Vec<BlockId>,
+    /// For each participant, the lowest counter it has not used yet. An identity is given out
+    /// once: one that was removed, from any container, is never used again.
+    next: BTreeMap<u32, u64>,
 }
 
 impl DocIds {
@@ -52,7 +55,7 @@ impl DocIds {
         for (container, runs) in runs {
             let mut at = 0u32;
             for (first, count) in runs {
-                if let Err(e) = ids.insert(&container, at, BlockId(0, first), count) {
+                if let Err(e) = ids.place(&container, at, BlockId(0, first), count) {
                     log::warn!("could not number {container:?}: {e}");
                     break;
                 }
@@ -60,11 +63,39 @@ impl DocIds {
             }
         }
         ids.revisions = (0u32..).zip(&doc.revisions).map(|(i, _)| BlockId(0, i)).collect();
+        // Tracked-change records are a list of their own, so theirs may repeat block numbers.
+        ids.next.insert(0, u64::from(next).max(doc.revisions.len() as u64));
         ids
     }
 
-    /// Puts the `count` identities starting at `first` into `container` at block `at`.
+    /// Whether `id` has never been given out in this document.
+    pub fn is_fresh(&self, id: BlockId) -> bool {
+        u64::from(id.1) >= self.next.get(&id.0).copied().unwrap_or(0)
+    }
+
+    /// Marks the `count` counters from `first` as given out.
+    fn use_up(&mut self, first: BlockId, count: u32) {
+        let end = u64::from(first.1) + u64::from(count);
+        let next = self.next.entry(first.0).or_insert(0);
+        *next = (*next).max(end);
+    }
+
+    /// Puts the `count` new identities starting at `first` into `container` at block `at`.
     pub fn insert(&mut self, container: &Container, at: u32, first: BlockId, count: u32) -> Result<(), CoauthorError> {
+        if !self.is_fresh(first) {
+            return Err(IdError::Taken(first).into());
+        }
+        self.place(container, at, first, count)?;
+        self.use_up(first, count);
+        Ok(())
+    }
+
+    /// Puts identities into `container` at block `at` without asking whether they are new:
+    /// numbering a base, or putting back the blocks of a table that was replaced whole.
+    fn place(&mut self, container: &Container, at: u32, first: BlockId, count: u32) -> Result<(), CoauthorError> {
+        if self.home.len().saturating_add(count as usize) > MAX_STORED_BLOCKS {
+            return Err(CoauthorError::Malformed("too many blocks".into()));
+        }
         let mut added = Vec::new();
         for n in 0..count {
             let id = BlockId(first.0, first.1.checked_add(n).ok_or(IdError::Exhausted)?);
@@ -110,6 +141,116 @@ impl DocIds {
     pub fn bump(&mut self, id: BlockId) {
         let version = self.versions.entry(id).or_insert(0);
         *version = version.saturating_add(1);
+    }
+
+    pub(crate) fn set_version(&mut self, id: BlockId, version: u64) {
+        if version == 0 {
+            self.versions.remove(&id);
+        } else {
+            self.versions.insert(id, version);
+        }
+    }
+
+    /// The identities of a container, in order.
+    pub fn ids_in(&self, container: &Container) -> Vec<BlockId> {
+        self.containers.get(container).map_or_else(Vec::new, |list| (0..list.len()).filter_map(|i| list.id_at(i)).collect())
+    }
+
+    /// How many tables deep a container is: 0 for the body and parts.
+    pub(crate) fn depth(&self, container: &Container) -> Option<usize> {
+        let mut container = *container;
+        for depth in 0..=PARA_WALK_DEPTH + 1 {
+            match container {
+                Container::Body | Container::Part(_) => return Some(depth),
+                Container::Cell { table, .. } => container = *self.home.get(&table)?,
+            }
+        }
+        None
+    }
+
+    /// The cell containers of a table, in document order.
+    fn cells_of(&self, table: BlockId) -> Vec<Container> {
+        let (lo, hi) = (Container::Cell { table, row: 0, cell: 0 }, Container::Cell { table, row: u32::MAX, cell: u32::MAX });
+        self.containers.range(lo..=hi).map(|(c, _)| *c).collect()
+    }
+
+    /// Every identity nested in the cells of `table`, at any depth, in document order.
+    pub fn nested_in(&self, table: BlockId) -> Vec<BlockId> {
+        let mut out = Vec::new();
+        self.collect_nested(table, 0, &mut out);
+        out
+    }
+
+    fn collect_nested(&self, table: BlockId, depth: usize, out: &mut Vec<BlockId>) {
+        if depth > PARA_WALK_DEPTH {
+            return;
+        }
+        for cell in self.cells_of(table) {
+            for id in self.ids_in(&cell) {
+                out.push(id);
+                self.collect_nested(id, depth + 1, out);
+            }
+        }
+    }
+
+    /// Takes the block `id` out of its container. The identity is never used again. Blocks
+    /// nested in it are left to [`Self::drop_cells`].
+    pub(crate) fn remove(&mut self, id: BlockId) -> Result<(), CoauthorError> {
+        let (container, index) = self.locate(id).ok_or_else(|| CoauthorError::UnknownIdentity(format!("{id:?}")))?;
+        if let Some(list) = self.containers.get_mut(&container) {
+            list.delete(index, 1)?;
+        }
+        self.home.remove(&id);
+        self.versions.remove(&id);
+        Ok(())
+    }
+
+    /// Forgets every block nested in `table`, at any depth, with their cell containers; returns
+    /// them in document order.
+    pub(crate) fn drop_cells(&mut self, table: BlockId) -> Vec<BlockId> {
+        let gone = self.nested_in(table);
+        let mut tables = vec![table];
+        tables.extend(&gone);
+        for t in tables {
+            for cell in self.cells_of(t) {
+                self.containers.remove(&cell);
+            }
+        }
+        for id in &gone {
+            self.home.remove(id);
+            self.versions.remove(id);
+        }
+        gone
+    }
+
+    /// Forgets a whole container (a removed part) and everything nested in it; returns its
+    /// blocks and theirs in document order.
+    pub(crate) fn drop_container(&mut self, container: &Container) -> Vec<BlockId> {
+        let mut gone = Vec::new();
+        for id in self.ids_in(container) {
+            gone.push(id);
+            gone.extend(self.drop_cells(id));
+            self.home.remove(&id);
+            self.versions.remove(&id);
+        }
+        self.containers.remove(container);
+        gone
+    }
+
+    /// Puts back, at block `at` of `container`, the identity of a block that was nested in a
+    /// table replaced whole ([`Self::drop_cells`]).
+    pub(crate) fn put_back(&mut self, container: &Container, at: u32, id: BlockId) -> Result<(), CoauthorError> {
+        self.place(container, at, id, 1)
+    }
+
+    /// Adds the identity of a new tracked-change record, after the others.
+    pub(crate) fn push_revision(&mut self, id: BlockId) -> Result<(), CoauthorError> {
+        if !self.is_fresh(id) || self.revisions.contains(&id) {
+            return Err(IdError::Taken(id).into());
+        }
+        self.revisions.push(id);
+        self.use_up(id, 1);
+        Ok(())
     }
 
     pub fn revision_id(&self, index: u32) -> Option<BlockId> {
@@ -248,6 +389,14 @@ struct WireDocIds {
     containers: Vec<WireContainer>,
     versions: Vec<WireVersion>,
     revisions: Vec<BlockId>,
+    next: Vec<WireNext>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireNext {
+    participant: u32,
+    next: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -270,6 +419,7 @@ impl From<DocIds> for WireDocIds {
             containers: ids.containers.into_iter().map(|(at, ids)| WireContainer { at, ids }).collect(),
             versions: ids.versions.into_iter().map(|(block, version)| WireVersion { block, version }).collect(),
             revisions: ids.revisions,
+            next: ids.next.into_iter().map(|(participant, next)| WireNext { participant, next }).collect(),
         }
     }
 }
@@ -296,6 +446,14 @@ impl TryFrom<WireDocIds> for DocIds {
             if ids.versions.insert(v.block, v.version).is_some() {
                 return Err(format!("the version of {:?} is listed twice", v.block));
             }
+        }
+        for n in wire.next {
+            if ids.next.insert(n.participant, n.next).is_some() {
+                return Err(format!("participant {} is listed twice", n.participant));
+            }
+        }
+        if let Some(id) = ids.home.keys().chain(&ids.revisions).find(|id| ids.is_fresh(**id)) {
+            return Err(format!("identity {id:?} is in use but marked as never given out"));
         }
         Ok(ids)
     }

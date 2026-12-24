@@ -1,10 +1,72 @@
-//! Who is editing which block. This is the data; the rules that change it come with the entries.
+//! Who is editing which block, and the rules for taking and letting go (design D473-D475).
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
 use crate::{BlockId, Participant};
+
+/// A hold goes stale once this much log time has passed since its holder's last hold or keep.
+pub const STALE_MS: i64 = 30_000;
+
+impl Holds {
+    pub fn holder(&self, id: BlockId) -> Option<Participant> {
+        self.by_block.get(&id).copied()
+    }
+
+    /// Whether `who` may take `id`: it is free, or `who`'s already, or its holder has sent no
+    /// hold or keep for [`STALE_MS`] of log time. Without a stamp (an entry still waiting for
+    /// the server) any hold counts as takeable; such an entry is applied again with its stamp.
+    pub fn may_take(&self, id: BlockId, who: Participant, stamp_ms: Option<i64>) -> bool {
+        let Some(holder) = self.holder(id) else { return true };
+        if holder == who {
+            return true;
+        }
+        let Some(stamp) = stamp_ms else { return true };
+        match self.alive_ms.get(&holder) {
+            Some(alive) => stamp.saturating_sub(*alive) >= STALE_MS,
+            None => true,
+        }
+    }
+
+    /// Gives `ids` to `who`; with a stamp, `who` counts as alive from then.
+    pub fn take(&mut self, ids: &[BlockId], who: Participant, stamp_ms: Option<i64>) {
+        for id in ids {
+            self.by_block.insert(*id, who);
+        }
+        if let Some(stamp) = stamp_ms {
+            self.alive_ms.insert(who, stamp);
+        }
+    }
+
+    /// Frees those of `ids` that `who` holds.
+    pub fn release(&mut self, ids: &[BlockId], who: Participant) {
+        for id in ids {
+            if self.holder(*id) == Some(who) {
+                self.by_block.remove(id);
+            }
+        }
+    }
+
+    /// Frees `ids` whoever holds them: the blocks are gone.
+    pub(crate) fn forget(&mut self, ids: &[BlockId]) {
+        for id in ids {
+            self.by_block.remove(id);
+        }
+    }
+
+    pub fn keep(&mut self, who: Participant, stamp_ms: i64) {
+        self.alive_ms.insert(who, stamp_ms);
+    }
+
+    pub fn held_by(&self, who: Participant) -> Vec<BlockId> {
+        self.by_block.iter().filter(|(_, by)| **by == who).map(|(id, _)| *id).collect()
+    }
+
+    pub(crate) fn holds_any(&self, who: Participant) -> bool {
+        self.by_block.values().any(|by| *by == who)
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "WireHolds", into = "WireHolds")]
