@@ -134,6 +134,12 @@ impl Ed {
     }
 }
 
+/// Tells `ed` that the room kept every picture it asked to upload; returns the frames that sends.
+pub(crate) fn uploaded(ed: &mut Ed, now: u64) -> Vec<String> {
+    let uploads = ed.co.pending_uploads();
+    uploads.iter().flat_map(|(sha256, ..)| ed.co.media_stored(sha256, true, now).expect("the answer is taken").send).collect()
+}
+
 /// The text of body block `block` of `doc`.
 pub(crate) fn text_of(doc: &Document, block: usize) -> String {
     doc.body.get(block).and_then(|b| b.as_para()).map(|p| p.plain_text()).unwrap_or_default()
@@ -362,7 +368,10 @@ pub(crate) fn settle(server: &mut DeterministicServer, eds: &mut [Ed], at_ms: i6
 pub(crate) fn agree(eds: &[Ed]) {
     for (i, ed) in eds.iter().enumerate() {
         assert_eq!(ed.co.waiting(), 0, "editor {i} has entries waiting");
-        assert_eq!(&ed.s.doc, ed.co.shared(), "editor {i} shows something other than the shared document");
+        // Pictures added live are shown from the store beside the document (P11).
+        let mut shown = ed.s.doc.clone();
+        shown.media.retain(|key, _| !key.starts_with("sha256-") || ed.co.shared().media.contains_key(key));
+        assert_eq!(&shown, ed.co.shared(), "editor {i} shows something other than the shared document");
     }
     for (i, ed) in eds.iter().enumerate().skip(1) {
         assert!(ed.co.state() == eds[0].co.state(), "editor {i} differs from editor 0");

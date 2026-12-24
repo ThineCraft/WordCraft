@@ -45,19 +45,18 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
 use collab_core::ids::Seq;
 use collab_live::client::{ClientError, Event, LiveConfig, LocalError, Phase, Stamp, Step};
 use serde_json::{Value as Json, json};
-use sha2::{Digest, Sha256};
 use wordcraft_coauthor::{
-    CheckpointFailure, HistoryError, LiveBase, LiveNotice, MAX_SESSION_DATA_BYTES, MIN_PRESENCE_INTERVAL_MS, MediaSource, PresenceNote,
-    TYPING_SEND_MS, TicketAnswer, WORDCRAFT_LIVE_FORMAT, WordCoauthor, WordLiveError,
+    CheckpointFailure, HistoryError, LiveBase, LiveNotice, MAX_SESSION_DATA_BYTES, MIN_PRESENCE_INTERVAL_MS, PresenceNote, TYPING_SEND_MS,
+    TicketAnswer, WORDCRAFT_LIVE_FORMAT, WordCoauthor, WordLiveError,
 };
 use wordcraft_engine::Session;
 use wordcraft_ui_egui::WordApp;
@@ -68,7 +67,7 @@ pub const MAX_FRAME_BYTES: usize = 2 << 20;
 /// The largest base file taken from the page, as for an ordinary open.
 pub const MAX_BASE_BYTES: usize = 512 << 20;
 /// The largest picture taken from the page, as the room keeps them.
-pub const MAX_MEDIA_BYTES: usize = 32 << 20;
+pub const MAX_MEDIA_BYTES: usize = wordcraft_coauthor::MAX_MEDIA_BYTES as usize;
 /// The most people a people list may name.
 pub const MAX_PEOPLE: usize = 256;
 /// The longest document id.
@@ -442,27 +441,6 @@ pub trait CrashNotes: Send + Sync {
     fn remove(&self, key: &str);
 }
 
-/// The pictures fetched or uploaded in this session, by key (`sha256-<hex>`): the coauthor writes
-/// checkpoints with them.
-#[derive(Clone, Default)]
-struct SharedMedia(Arc<Mutex<BTreeMap<String, Arc<Vec<u8>>>>>);
-
-impl SharedMedia {
-    fn insert(&self, sha256: &str, bytes: Arc<Vec<u8>>) {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).insert(format!("sha256-{sha256}"), bytes);
-    }
-
-    fn contains(&self, sha256: &str) -> bool {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).contains_key(&format!("sha256-{sha256}"))
-    }
-}
-
-impl MediaSource for SharedMedia {
-    fn bytes(&self, key: &str) -> Option<Arc<Vec<u8>>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).get(key).cloned()
-    }
-}
-
 /// The live seat: the live room client while a session runs, beside the egui app. The session
 /// the person sees stays the app's; the seat is handed it for each change
 /// ([`LiveSeat::submit`]) and once per frame ([`LiveSeat::after_frame`]).
@@ -482,9 +460,6 @@ pub struct LiveSeat {
     last_state: Option<LiveEditorMsg>,
     /// Notices for the app to show, oldest first.
     shown: VecDeque<ShownNotice>,
-    media: SharedMedia,
-    /// Pictures asked of the page on this connection.
-    asked_media: BTreeSet<String>,
     /// Where the others' carets are, as their latest presence notes say.
     carets: BTreeMap<u32, PresenceNote>,
 }
@@ -503,8 +478,6 @@ impl LiveSeat {
             crashed_at: None,
             last_state: Some(idle),
             shown: VecDeque::new(),
-            media: SharedMedia::default(),
-            asked_media: BTreeSet::new(),
             carets: BTreeMap::new(),
         }
     }
@@ -740,8 +713,6 @@ impl LiveSeat {
         };
         match message {
             LivePageMsg::Open => {
-                // Pictures not yet arrived are asked for again on the new connection.
-                self.asked_media.clear();
                 // The room sends everyone's caret again.
                 self.carets.clear();
                 let frames = coauthor.connected(now_ms);
@@ -760,22 +731,19 @@ impl LiveSeat {
             LivePageMsg::MediaStored { sha256, ok } => {
                 if !ok {
                     log::warn!("live: a picture was not kept by the room");
-                    coauthor.media_failed(&sha256);
                 }
+                let result = coauthor.media_stored(&sha256, ok, now_ms);
+                self.after(result, out);
             }
             LivePageMsg::Tick | LivePageMsg::Start { .. } | LivePageMsg::People(_) | LivePageMsg::Stop => {}
         }
     }
 
-    /// A picture the page fetched: kept for checkpoints when its bytes match its hash.
+    /// A picture the page fetched, or could not fetch.
     fn media_arrived(&mut self, sha256: &str, bytes: Option<Vec<u8>>) {
         let Some(coauthor) = self.coauthor.as_mut() else { return };
         match bytes {
-            Some(bytes) if hex(&Sha256::digest(&bytes)) == sha256 => self.media.insert(sha256, Arc::new(bytes)),
-            Some(_) => {
-                log::warn!("live: a picture's bytes do not match its hash; dropped");
-                coauthor.media_failed(sha256);
-            }
+            Some(bytes) => coauthor.media_arrived(sha256, bytes),
             None => coauthor.media_failed(sha256),
         }
     }
@@ -809,7 +777,6 @@ impl LiveSeat {
             Some(seq) => notes.write(&key, &seq.0.to_string()),
             None => notes.remove(&key),
         }));
-        coauthor.set_media_source(Box::new(self.media.clone()));
         self.page_may_edit = can_edit;
         self.expected_base = None;
         self.base_loaded = false;
@@ -828,7 +795,6 @@ impl LiveSeat {
         }
         self.expected_base = None;
         self.base_loaded = false;
-        self.asked_media.clear();
         self.carets.clear();
     }
 
@@ -927,15 +893,10 @@ impl LiveSeat {
         let Some(coauthor) = self.coauthor.as_mut() else { return };
         out.extend(coauthor.tick(now_ms).into_iter().map(LiveEditorMsg::Send));
         for (sha256, mime, bytes) in coauthor.pending_uploads() {
-            self.media.insert(&sha256, Arc::clone(&bytes));
             out.push(LiveEditorMsg::MediaPut { sha256, mime, bytes });
         }
         if self.base_loaded {
-            for media in coauthor.state().missing_media.values() {
-                if !self.media.contains(&media.sha256) && self.asked_media.insert(media.sha256.clone()) {
-                    out.push(LiveEditorMsg::MediaGet { sha256: media.sha256.clone() });
-                }
-            }
+            out.extend(coauthor.wanted_media().into_iter().map(|sha256| LiveEditorMsg::MediaGet { sha256 }));
         }
         let notices = coauthor.take_notices();
         for notice in notices {
@@ -1046,6 +1007,8 @@ fn shown_notice(notice: &LiveNotice, people: &[PagePerson]) -> ShownNotice {
         LiveNotice::BuildRefused => ShownNotice::BuildRefused,
         LiveNotice::EngineMismatch => ShownNotice::EngineMismatch,
         LiveNotice::MediaFailed { .. } => ShownNotice::MediaFailed,
+        LiveNotice::MediaNotShared => ShownNotice::MediaNotShared,
+        LiveNotice::PictureTooLarge => ShownNotice::PictureTooLarge,
         LiveNotice::CheckpointFailed { reason } => ShownNotice::CheckpointFailed {
             reason: match reason {
                 CheckpointFailure::TooLarge => CheckpointProblem::TooLarge,

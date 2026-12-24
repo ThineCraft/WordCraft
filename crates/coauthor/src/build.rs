@@ -1,15 +1,19 @@
 //! Entries from changes: what a command did, as the `wordcraft/1` entry every editor applies.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use collab_live::ids::{IdError, LiveId};
-use sha2::{Digest, Sha256};
-use wordcraft_doc::{Block, Document, PARA_WALK_DEPTH, Table};
+use wordcraft_doc::edit::{Renumber, block_refs, renumber_block};
+use wordcraft_doc::{Block, Blocks, Document, NoteSeparators, PARA_WALK_DEPTH, Table};
 
 use crate::apply::{block_at, count_nested};
 use crate::entry::{BlocksEntry, ChangedPart, ContainerOps, DocPart, Entry, MediaRef, NewPart, NumberingOp, Op, StyleOp, WireBlock, map_revisions};
+use crate::media::{MAX_MEDIA_BYTES, media_key, mime_of_key, recorded_hash, sha256_hex, sniff};
 use crate::{BlockId, BlockOp, Change, CoauthorError, Container, DocIds, DocPartKind, Participant, SharedState};
+
+/// A picture an entry brings in: its reference, and its bytes when they are here.
+pub(crate) type Picture = (MediaRef, Option<Arc<Vec<u8>>>);
 
 /// The entry for `change`, which a command made to `state.doc`, giving `after`. Always a
 /// `blocks` entry, so author, styles and numbering travel with the command (D490).
@@ -24,6 +28,20 @@ pub fn build_entry(
     me: Participant,
     new_ids: &mut dyn FnMut(u32) -> Result<LiveId, IdError>,
 ) -> Result<Entry, CoauthorError> {
+    let mut entry = build_blocks(state, after, change, author, me, new_ids)?;
+    name_pictures(state, &mut entry, &|key| after.media.get(key).cloned())?;
+    Ok(Entry::Blocks(Box::new(entry)))
+}
+
+/// [`build_entry`] before the pictures are named: the blocks still have the keys of `after`.
+pub(crate) fn build_blocks(
+    state: &SharedState,
+    after: &Document,
+    change: &Change,
+    author: &str,
+    me: Participant,
+    new_ids: &mut dyn FnMut(u32) -> Result<LiveId, IdError>,
+) -> Result<BlocksEntry, CoauthorError> {
     let mut entry = BlocksEntry { author: author.to_owned(), ..BlocksEntry::default() };
     let local = revisions(state, after, change, &mut entry, new_ids)?;
     let mut builder = Builder { state, after, me, new_ids, local, rev_table: Vec::new(), entry };
@@ -61,11 +79,113 @@ pub fn build_entry(
     }
     entry.comments_removed.clone_from(&change.comments_removed);
     doc_parts(&state.doc, after, change, &mut entry);
-    for key in &change.media_added {
-        let bytes = after.media.get(key).ok_or_else(|| unknown(key))?;
-        entry.media.push(media_ref(bytes));
+    Ok(entry)
+}
+
+/// Every block `entry` sends.
+fn sent_blocks(entry: &mut BlocksEntry) -> Vec<&mut Block> {
+    let mut out: Vec<&mut Block> = Vec::new();
+    for op in entry.containers.iter_mut().flat_map(|c| &mut c.ops) {
+        match op {
+            Op::Replace { block, .. } => out.push(&mut block.block),
+            Op::Insert { blocks, .. } => out.extend(blocks.iter_mut().map(|(_, b)| &mut b.block)),
+            Op::Remove { .. } => {}
+        }
     }
-    Ok(Entry::Blocks(Box::new(entry)))
+    out.extend(entry.parts_created.iter_mut().flat_map(|p| p.blocks.iter_mut().map(|(_, b)| &mut b.block)));
+    for part in &mut entry.doc_parts {
+        match part {
+            DocPart::FootnoteSeparators(s) | DocPart::EndnoteSeparators(s) => {
+                let lists = [&mut s.separator, &mut s.continuation_separator, &mut s.continuation_notice];
+                out.extend(lists.into_iter().flatten().flatten().map(Arc::make_mut));
+            }
+            DocPart::Glossary(entries) => out.extend(entries.iter_mut().flat_map(|e| &mut e.blocks).map(Arc::make_mut)),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The picture keys of what `entry` replaces or removes: those the document shows there now.
+fn replaced_keys(state: &SharedState, entry: &BlocksEntry) -> BTreeSet<String> {
+    let doc = &state.doc;
+    let mut old: Vec<&Arc<Block>> = Vec::new();
+    for op in entry.containers.iter().flat_map(|c| &c.ops) {
+        if let Op::Replace { id, .. } | Op::Remove { id, .. } = op {
+            old.extend(block_at(doc, &state.ids, *id));
+        }
+    }
+    old.extend(entry.parts_removed.iter().filter_map(|id| doc.parts.get(id)).flat_map(|p| &p.blocks));
+    let separators = |s: &'_ NoteSeparators| -> Vec<Blocks> {
+        [&s.separator, &s.continuation_separator, &s.continuation_notice].into_iter().flatten().cloned().collect()
+    };
+    let notes: Vec<Blocks> = [&doc.footnote_separators, &doc.endnote_separators].into_iter().flat_map(separators).collect();
+    let mut keys = BTreeSet::new();
+    if !entry.doc_parts.is_empty() {
+        old.extend(notes.iter().flatten());
+        old.extend(doc.glossary.iter().flat_map(|e| &e.blocks));
+        keys.extend(doc.settings.page_picture.iter().map(|p| p.media.clone()));
+    }
+    keys.extend(old.into_iter().flat_map(|b| block_refs(b).media));
+    keys
+}
+
+/// Gives each picture `entry` brings in its `sha256-` key (P11) and lists it in the entry. A
+/// picture the replaced content showed keeps its key, as everyone has it; any other, one cut
+/// earlier and brought back included, travels by its hash. `bytes` finds a picture by key.
+pub(crate) fn name_pictures(
+    state: &SharedState,
+    entry: &mut BlocksEntry,
+    bytes: &dyn Fn(&str) -> Option<Arc<Vec<u8>>>,
+) -> Result<Vec<Picture>, CoauthorError> {
+    let mut named: BTreeSet<String> = sent_blocks(entry).iter().flat_map(|b| block_refs(b).media).collect();
+    for part in &entry.doc_parts {
+        if let DocPart::Settings(settings) = part {
+            named.extend(settings.page_picture.iter().map(|p| p.media.clone()));
+        }
+    }
+    named.retain(|key| !key.is_empty());
+    if named.is_empty() {
+        return Ok(Vec::new());
+    }
+    let shown = replaced_keys(state, entry);
+    let mut renamed = Renumber::default();
+    let mut pictures: BTreeMap<String, Picture> = BTreeMap::new();
+    for key in named.difference(&shown) {
+        let (media, found) = match bytes(key) {
+            Some(found) => {
+                if found.len() as u64 > MAX_MEDIA_BYTES {
+                    return Err(CoauthorError::OversizedPicture);
+                }
+                let media = MediaRef { sha256: sha256_hex(&found), mime: sniff(&found).to_owned(), size: found.len() as u64 };
+                let now = media_key(&media.sha256, &media.mime);
+                if *key != now {
+                    renamed.media.insert(key.clone(), now);
+                }
+                (media, Some(found))
+            }
+            None => {
+                let Some(sha256) = recorded_hash(key) else { continue };
+                (MediaRef { sha256: sha256.to_owned(), mime: mime_of_key(key).to_owned(), size: 0 }, None)
+            }
+        };
+        pictures.entry(media.key()).or_insert((media, found));
+    }
+    if !renamed.is_empty() {
+        for block in sent_blocks(entry) {
+            renumber_block(block, &renamed);
+        }
+        for part in &mut entry.doc_parts {
+            if let DocPart::Settings(settings) = part
+                && let Some(picture) = &mut settings.page_picture
+                && let Some(now) = renamed.media.get(&picture.media)
+            {
+                picture.media.clone_from(now);
+            }
+        }
+    }
+    entry.media = pictures.values().map(|(media, _)| media.clone()).collect();
+    Ok(pictures.into_values().collect())
 }
 
 fn unknown(what: &impl std::fmt::Debug) -> CoauthorError {
@@ -321,23 +441,4 @@ fn doc_parts(before: &Document, after: &Document, change: &Change, entry: &mut B
             DocPartKind::Glossary => entry.doc_parts.push(DocPart::Glossary(after.glossary.clone())),
         }
     }
-}
-
-pub(crate) fn media_ref(bytes: &[u8]) -> MediaRef {
-    let sha256 = Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
-    MediaRef { sha256, mime: sniff(bytes).to_owned(), size: bytes.len() as u64 }
-}
-
-/// The picture type its first bytes show.
-fn sniff(bytes: &[u8]) -> &'static str {
-    const KINDS: [(&[u8], &str); 7] = [
-        (b"\x89PNG\r\n\x1a\n", "image/png"),
-        (b"\xff\xd8\xff", "image/jpeg"),
-        (b"GIF8", "image/gif"),
-        (b"BM", "image/bmp"),
-        (b"II*\0", "image/tiff"),
-        (b"MM\0*", "image/tiff"),
-        (b"\x01\0\0\0", "image/x-emf"),
-    ];
-    KINDS.iter().find(|(magic, _)| bytes.starts_with(magic)).map_or("application/octet-stream", |(_, mime)| mime)
 }

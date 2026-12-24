@@ -667,6 +667,44 @@ fn a_new_picture_is_uploaded_beside_the_log() {
     assert_eq!(put.binaries().first().map(|(_, bytes)| bytes.len()), Some(PNG.len()));
     let again = seat.handle(LivePageMsg::Tick, 200 + TYPING_SEND_MS);
     assert!(!again.iter().any(|message| matches!(message, LiveEditorMsg::MediaPut { .. })), "each picture goes once");
+    assert!(!entries(&out).iter().any(|entry| matches!(entry, Entry::Blocks(_))), "the entry waits for the picture");
+
+    let out = seat.handle(LivePageMsg::MediaStored { sha256: sha.clone(), ok: true }, 2_000);
+    let frame = sends(&out).into_iter().find(|frame| frame["payload"].as_str().is_some_and(|p| p.contains(&sha))).expect("the entry goes");
+
+    // Another tab is told of the entry: it asks for the picture once, and keeps what matches.
+    let (mut other, _) = opened(Arc::default(), 10);
+    let mut theirs = Session::new(Document::new());
+    join_live(&mut other, &mut theirs, 4, 10);
+    let ordered = json!({"type":"entry","entry":{
+        "seq":1,"at_ms":T0,"seed":7,"kind":"change","participant":3,"client":"00000000-0000-0000-0000-000000000003",
+        "local":1,"seen":0,"payload":frame["payload"],"cancelled":false}});
+    let mut out = other.handle(LivePageMsg::Frame(ordered.to_string()), 3_000);
+    out.extend(other.after_frame(&mut theirs, 3_001));
+    let gets = |out: &[LiveEditorMsg]| out.iter().filter(|m| matches!(m, LiveEditorMsg::MediaGet { .. })).count();
+    assert_eq!(gets(&out), 1, "{out:?}");
+    assert_eq!(gets(&other.handle(LivePageMsg::Tick, 3_100)), 0, "asked for once");
+    other.handle(LivePageMsg::Media { sha256: sha.clone(), bytes: Some(PNG.to_vec()) }, 3_200);
+    other.after_frame(&mut theirs, 3_201);
+    assert!(theirs.doc.media.values().any(|bytes| bytes.as_slice() == PNG), "the picture is shown");
+}
+
+#[test]
+fn an_upload_the_room_did_not_keep_is_told() {
+    let (mut seat, _) = opened(Arc::default(), 10);
+    let mut session = Session::new(Document::new());
+    join_live(&mut seat, &mut session, 3, 10);
+    session
+        .run("insert.picture", &json!({"data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="}))
+        .unwrap();
+    let out = seat.after_frame(&mut session, 100);
+    let Some(LiveEditorMsg::MediaPut { sha256, .. }) = out.iter().find(|m| matches!(m, LiveEditorMsg::MediaPut { .. })) else {
+        panic!("the picture goes up: {out:?}")
+    };
+    seat.handle(LivePageMsg::MediaStored { sha256: sha256.clone(), ok: false }, 200);
+    seat.after_frame(&mut session, 201);
+    assert!(session.doc.media.is_empty(), "the change is taken back");
+    assert!(seat.take_shown().contains(&ShownNotice::MediaNotShared));
 }
 
 #[test]

@@ -135,6 +135,10 @@ pub enum ShownNotice {
     EngineMismatch,
     /// A picture's bytes could not be fetched or kept.
     MediaFailed,
+    /// A picture the person added could not be uploaded, so the change was taken back.
+    MediaNotShared,
+    /// A picture was over the room's limit, so it was not added.
+    PictureTooLarge,
     /// A copy of the room could not be kept here.
     CheckpointFailed {
         reason: CheckpointProblem,
@@ -167,6 +171,8 @@ impl std::fmt::Debug for ShownNotice {
             Self::BuildRefused => f.write_str("BuildRefused"),
             Self::EngineMismatch => f.write_str("EngineMismatch"),
             Self::MediaFailed => f.write_str("MediaFailed"),
+            Self::MediaNotShared => f.write_str("MediaNotShared"),
+            Self::PictureTooLarge => f.write_str("PictureTooLarge"),
             Self::Encrypted => f.write_str("Encrypted"),
         }
     }
@@ -266,6 +272,8 @@ pub fn notice_text(notice: &ShownNotice) -> String {
             tl!("This document is open in a different version of WordCraft. Try again when the others have reloaded or closed it.").to_string()
         }
         ShownNotice::MediaFailed => tl!("A picture couldn't be fetched, so it isn't shown.").to_string(),
+        ShownNotice::MediaNotShared => tl!("A picture couldn't be shared, so your change with it was taken back.").to_string(),
+        ShownNotice::PictureTooLarge => tl!("A picture over 32 MB can't be shared while editing together, so it wasn't added.").to_string(),
         ShownNotice::CheckpointFailed { reason } => match reason {
             CheckpointProblem::TooLarge => tl!("This document is too large for a copy of it to be kept here."),
             CheckpointProblem::MissingPicture => tl!("A copy of this document couldn't be kept here, because a picture hasn't arrived."),

@@ -24,11 +24,10 @@ use wordcraft_doc::numbering::{AbstractNum, Num};
 use wordcraft_doc::{Block, Comment, Document, Part, PartKind, Revision, Style, TextBody};
 
 use crate::apply::{block_at, blocks_of, set_doc_part};
+use crate::build::build_blocks;
 use crate::diff::doc_parts_differing;
 use crate::entry::{BlocksEntry, DocPart, Entry, Op, WireBlock, map_revisions};
-use crate::{
-    BlockId, BlockOp, Change, Container, ContainerChange, DocIds, DocPartKind, HistoryError, Participant, STALE_MS, SharedState, build_entry,
-};
+use crate::{BlockId, BlockOp, Change, Container, ContainerChange, DocIds, DocPartKind, HistoryError, Participant, STALE_MS, SharedState};
 
 /// How many of a person's own actions Undo can take back (D484).
 pub const PERSONAL_HISTORY_ACTIONS: usize = 100;
@@ -328,7 +327,9 @@ impl PersonalHistory {
             }
             return Err(HistoryError::Left { blocks: plan.left, parts: plan.parts_left });
         }
-        let entry = build_entry(state, &plan.target, &plan.change, author, me, new_ids).map_err(|e| HistoryError::Failed(e.to_string()))?;
+        // The pictures are named by whoever sends the entry, which keeps and uploads their bytes.
+        let entry = build_blocks(state, &plan.target, &plan.change, author, me, new_ids).map_err(|e| HistoryError::Failed(e.to_string()))?;
+        let entry = Entry::Blocks(Box::new(entry));
         let label = stack.pop_back().map(|a| a.label).unwrap_or_default();
         let (blocks, revisions) = plan.renamed(&entry);
         self.rename(&blocks, &revisions);

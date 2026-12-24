@@ -9,6 +9,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use wordcraft_doc::Document;
 
+use crate::media::recorded_hash;
+
 /// The hashes of the pictures hashed so far, by key, so that each is read once.
 #[derive(Debug, Default)]
 pub struct MediaHashes(Mutex<BTreeMap<String, Hashed>>);
@@ -23,8 +25,10 @@ impl MediaHashes {
         if let Some(recorded) = recorded_hash(key) {
             return Some(recorded.to_owned());
         }
-        let bytes = media.get(key)?;
         let mut cache = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        // A base picture whose bytes went (cut, then the base loaded again) keeps the hash
+        // they had, rather than none.
+        let Some(bytes) = media.get(key) else { return cache.get(key).map(|(_, hash)| hex(hash)) };
         let hash = match cache.get(key) {
             Some((of, hash)) if Arc::ptr_eq(of, bytes) => *hash,
             _ => {
@@ -33,14 +37,12 @@ impl MediaHashes {
                 hash
             }
         };
-        Some(hash.iter().map(|b| format!("{b:02x}")).collect())
+        Some(hex(&hash))
     }
 }
 
-/// The hash a picture added in a live room has in its key (P11).
-pub(crate) fn recorded_hash(key: &str) -> Option<&str> {
-    let hash = key.strip_prefix("sha256-")?;
-    (hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))).then_some(hash)
+fn hex(hash: &[u8]) -> String {
+    hash.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Every picture key `value` names.

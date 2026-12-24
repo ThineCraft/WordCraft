@@ -55,6 +55,11 @@ pub enum LiveNotice {
     EngineMismatch,
     /// A picture's bytes could not be fetched.
     MediaFailed { sha256: String },
+    /// A picture the person added could not be uploaded, so the change that brought it in was
+    /// taken back.
+    MediaNotShared,
+    /// A picture is over the room's limit, so it was not added.
+    PictureTooLarge,
     /// A checkpoint of the room could not be written here, so this editor keeps none. Told
     /// once for each reason.
     CheckpointFailed { reason: CheckpointFailure },
@@ -94,6 +99,8 @@ impl fmt::Debug for LiveNotice {
             Self::BuildRefused => f.write_str("BuildRefused"),
             Self::EngineMismatch => f.write_str("EngineMismatch"),
             Self::MediaFailed { sha256 } => f.debug_struct("MediaFailed").field("sha256", sha256).finish(),
+            Self::MediaNotShared => f.write_str("MediaNotShared"),
+            Self::PictureTooLarge => f.write_str("PictureTooLarge"),
             Self::CheckpointFailed { reason } => f.debug_struct("CheckpointFailed").field("reason", reason).finish(),
         }
     }

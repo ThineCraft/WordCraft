@@ -153,7 +153,7 @@ pub struct MediaRef {
 impl MediaRef {
     /// The key the picture has in [`wordcraft_doc::Document::media`] (P11).
     pub fn key(&self) -> String {
-        format!("sha256-{}", self.sha256)
+        crate::media::media_key(&self.sha256, &self.mime)
     }
 
     /// Whether the hash is 64 lowercase hex digits.

@@ -14,18 +14,24 @@ use collab_live::client::{AgreedSnapshot, Effect, Event, LiveClient, LiveConfig,
 use protocol::live::{AGREEMENT_EVERY, LiveBuild, LiveClientMsg, MAX_PAYLOAD_BYTES, MajorReason, RefusedReason};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use wordcraft_doc::edit::Renumber;
+use wordcraft_doc::edit::{Renumber, block_refs};
 use wordcraft_doc::{Block, Document, Pos};
 use wordcraft_engine::{Selection, Session};
 
+use crate::apply::{Applying, apply};
+use crate::build::Picture;
+use crate::build::{build_blocks, name_pictures};
 use crate::draft::{Draft, block_size};
 use crate::editor::{CrashNote, LostText, WordLiveEditor};
-use crate::entry::{Entry, NumberingOp, map_revisions};
+use crate::entry::{Entry, NumberingOp, Op, map_revisions};
+use crate::fingerprint::shown_media;
+use crate::media::{recorded_hash, sha256_hex};
+use crate::renumber::settle_numbers;
 use crate::save::checkpoint_of;
 use crate::undo::{PersonalHistory, TYPING_LABEL, action_from_applied};
 use crate::{
     BlockId, BlockOp, Change, CheckpointFailure, CoauthorError, DocIds, HistoryError, Holds, LiveNotice, MIN_PRESENCE_INTERVAL_MS, MediaHashes,
-    MediaSource, Participant, PresenceNote, STALE_MS, SessionData, SharedState, TicketAnswer, WordCheckpoint, WordLiveError, build_entry, encode,
+    MediaSource, MediaStore, Participant, PresenceNote, STALE_MS, SessionData, SharedState, TicketAnswer, WordCheckpoint, WordLiveError, encode,
     find_changes, fingerprint, unshareable,
 };
 
@@ -102,6 +108,21 @@ fn read(bytes: &[u8]) -> Result<Document, CoauthorError> {
     wordcraft_docx::read(bytes).map_err(|e| CoauthorError::Docx(e.to_string()))
 }
 
+/// A content entry held back until the pictures it brings in are stored in the room; entries
+/// made after it wait behind it, in order (D481, F11). It shows at once all the same.
+struct Queued {
+    entry: Entry,
+    payload: String,
+    /// The pictures it waits for, by SHA-256.
+    needs: BTreeSet<String>,
+    makes_numbers: bool,
+    /// The numbers its parts, comments and lists have as shown now.
+    numbers: Option<Renumber>,
+    undo: bool,
+    /// The person's history before this entry, put back if it is taken back.
+    history: PersonalHistory,
+}
+
 /// An own entry the server has not put in order yet.
 struct OwnSent {
     /// Its local number, which [`WordLiveEditor`] keeps its result under; `None` for a hold,
@@ -170,9 +191,20 @@ pub struct WordCoauthor {
     history: PersonalHistory,
     /// The label of the action the draft's changes belong to.
     draft_label: Option<String>,
-    /// Pictures the person's sent entries named, whose bytes the host still has to upload:
-    /// (SHA-256 in hex, type, bytes).
+    /// Pictures whose bytes the host still has to upload: (SHA-256 in hex, type, bytes).
     uploads: Vec<(String, String, Arc<Vec<u8>>)>,
+    /// The bytes of pictures added or fetched, outside the editor's snapshots (P11).
+    pictures: MediaStore,
+    /// Uploads the room has not answered yet, by SHA-256: the type.
+    uploading: BTreeMap<String, String>,
+    /// Pictures the room is known to keep.
+    stored: BTreeSet<String>,
+    /// Pictures already asked for on this connection.
+    asked: BTreeSet<String>,
+    /// Entries waiting for their pictures.
+    queue: VecDeque<Queued>,
+    /// The shared state with the queued entries on top, while any wait.
+    projected: Option<Box<SharedState>>,
     /// The caret last given to the client, and when.
     presence: Option<(PresenceNote, u64)>,
     /// A moved caret waits for [`MIN_PRESENCE_INTERVAL_MS`] to pass.
@@ -214,6 +246,12 @@ impl WordCoauthor {
             history: PersonalHistory::default(),
             draft_label: None,
             uploads: Vec::new(),
+            pictures: MediaStore::default(),
+            uploading: BTreeMap::new(),
+            stored: BTreeSet::new(),
+            asked: BTreeSet::new(),
+            queue: VecDeque::new(),
+            projected: None,
             presence: None,
             presence_waiting: false,
         })
@@ -224,6 +262,9 @@ impl WordCoauthor {
         // Frames kept for the old connection go again from the client, which counts every
         // waiting entry as unsent once it reconnects.
         self.outbox.clear();
+        // Answers lost with the old connection are asked for again.
+        self.asked.clear();
+        self.uploads = self.uploading.iter().filter_map(|(sha256, mime)| Some((sha256.clone(), mime.clone(), self.pictures.get(sha256)?))).collect();
         self.client.connected(now_ms)
     }
 
@@ -248,6 +289,7 @@ impl WordCoauthor {
         let mut editor = WordLiveEditor::new(base.state()?);
         editor.take_over(&mut self.editor);
         self.editor = editor;
+        self.projected = None;
         self.behind = true;
         // The history names blocks and versions of the state just left (D484).
         self.history.clear();
@@ -334,11 +376,11 @@ impl WordCoauthor {
         let anchor = self.shown_ids.pos_to_block(&self.shown, &session.sel.anchor);
         let focus = self.shown_ids.pos_to_block(&self.shown, &session.sel.focus);
         self.reconcile_draft();
-        let doc = self.draft.overlay(self.editor.state());
+        let doc = self.to_show();
         let place = |at: Option<(BlockId, usize)>, old: &Pos, doc: &Document, ids: &DocIds| {
             at.and_then(|(id, off)| ids.block_to_pos(doc, id, off)).unwrap_or_else(|| doc.clamp(old))
         };
-        let ids = self.editor.state().ids.clone();
+        let ids = self.view().ids.clone();
         let sel = Selection { anchor: place(anchor, &session.sel.anchor, &doc, &ids), focus: place(focus, &session.sel.focus, &doc, &ids) };
         self.set_shown(session, doc, ids, sel);
     }
@@ -357,6 +399,8 @@ impl WordCoauthor {
     /// The person leaves: sends the draft, lets go of everything held, then the leave frame.
     pub fn leave(&mut self, now_ms: u64) -> Vec<String> {
         let mut step = Step { send: std::mem::take(&mut self.outbox), events: Vec::new() };
+        // Entries still waiting for a picture cannot go.
+        self.abandon_queue();
         self.flush(now_ms, &mut step);
         // What could not be sent (offline, read only, or waiting on an own entry's numbers) is
         // gone once the person has left: they are told, with the text.
@@ -389,9 +433,9 @@ impl WordCoauthor {
         self.client.can_edit()
     }
 
-    /// How many of the person's entries wait for the server.
+    /// How many of the person's entries wait for the server, or for their pictures.
     pub fn waiting(&self) -> usize {
-        self.client.pending()
+        self.client.pending().saturating_add(self.queue.len())
     }
 
     /// Who is editing a block, as the person's document shows it.
@@ -423,14 +467,56 @@ impl WordCoauthor {
         self.me()
     }
 
-    /// The pictures the person's sent entries named, for the host to upload beside the log,
-    /// each once: (SHA-256 in hex, type, bytes).
+    /// The pictures the person's entries bring in, for the host to upload beside the log, each
+    /// once: (SHA-256 in hex, type, bytes). An entry waits until [`Self::media_stored`] says its
+    /// pictures are kept.
     pub fn pending_uploads(&mut self) -> Vec<(String, String, Arc<Vec<u8>>)> {
         std::mem::take(&mut self.uploads)
     }
 
-    /// The bytes of the picture with this SHA-256 could not be fetched or kept: the person is
-    /// told.
+    /// The room answered an upload. Kept: the entries waiting for the picture go. Not kept: the
+    /// change that brought it in is taken back, with what was made on top of it, and the person
+    /// is told. Call [`Self::show`] after it.
+    pub fn media_stored(&mut self, sha256: &str, ok: bool, now_ms: u64) -> Result<Step, WordLiveError> {
+        if self.uploading.remove(sha256).is_none() {
+            return Ok(Step::default());
+        }
+        if ok {
+            self.stored.insert(sha256.to_owned());
+        } else {
+            self.notices.push(LiveNotice::MediaNotShared);
+            self.take_back(sha256);
+        }
+        self.behind = true;
+        let mut step = Step::default();
+        self.housekeeping(now_ms, &mut step);
+        Ok(self.outbox_first(step))
+    }
+
+    /// Bytes fetched for the picture with this SHA-256: kept when they match it. Call
+    /// [`Self::show`] after it.
+    pub fn media_arrived(&mut self, sha256: &str, bytes: Vec<u8>) {
+        if sha256_hex(&bytes) != sha256 {
+            log::warn!(target: "wordcraft_coauthor", "a picture's bytes do not match its hash; dropped");
+            self.media_failed(sha256);
+            return;
+        }
+        self.pictures.add(Arc::new(bytes));
+        self.behind = true;
+    }
+
+    /// The pictures to fetch from the room, by SHA-256: those the document names and the store
+    /// does not have, each once a connection, and those a checkpoint lacked.
+    pub fn wanted_media(&mut self) -> Vec<String> {
+        let again = std::mem::take(&mut self.checkpoint_failures().wanted);
+        for sha256 in &again {
+            self.asked.remove(sha256);
+        }
+        let missing: Vec<String> = self.view().missing_media.values().map(|m| m.sha256.clone()).chain(again).collect();
+        missing.into_iter().filter(|sha256| self.pictures.get(sha256).is_none() && self.asked.insert(sha256.clone())).collect()
+    }
+
+    /// The bytes of the picture with this SHA-256 could not be fetched: the person is told.
     pub fn media_failed(&mut self, sha256: &str) {
         self.notices.push(LiveNotice::MediaFailed { sha256: sha256.to_owned() });
     }
@@ -509,8 +595,28 @@ impl WordCoauthor {
             AgreedSnapshot::Editor(editor) => editor.state(),
             AgreedSnapshot::Saved(state) => state,
         };
-        let written = checkpoint_of(state, at, &self.hashes, self.media.as_deref());
-        Ok(written.inspect_err(|error| self.checkpoint_failed(failure(error)))?)
+        let written = checkpoint_of(state, at, &self.hashes, Some(&self.sources()));
+        Ok(written.inspect_err(|error| {
+            if matches!(error, CoauthorError::MissingMedia(_)) {
+                self.want_shown_pictures(state);
+            }
+            self.checkpoint_failed(failure(error));
+        })?)
+    }
+
+    fn sources(&self) -> Sources<'_> {
+        Sources { pictures: &self.pictures, other: self.media.as_deref() }
+    }
+
+    /// Fetch every picture `state` shows and lacks, for the next offer of a checkpoint ticket
+    /// (D481).
+    fn want_shown_pictures(&self, state: &SharedState) {
+        let lacking: Vec<String> = shown_media(&state.doc)
+            .iter()
+            .filter(|key| !state.doc.media.contains_key(*key) && self.sources().bytes(key).is_none())
+            .filter_map(|key| recorded_hash(key).map(str::to_owned))
+            .collect();
+        self.checkpoint_failures().wanted.extend(lacking);
     }
 
     fn checkpoint_failures(&self) -> MutexGuard<'_, CheckpointFailures> {
@@ -581,9 +687,9 @@ impl WordCoauthor {
     /// The copy the person sees now, waiting changes included. It carries no session data: the
     /// room keeps it below the current file and never loads it as a base.
     fn shown_copy(&self) -> Result<WordCheckpoint, CoauthorError> {
-        let mut shown = self.editor.state().clone();
+        let mut shown = self.view().clone();
         shown.doc = self.draft.overlay(&shown);
-        let mut copy = checkpoint_of(&shown, self.client.agreed_seq(), &self.hashes, self.media.as_deref())?;
+        let mut copy = checkpoint_of(&shown, self.client.agreed_seq(), &self.hashes, Some(&self.sources()))?;
         copy.session_data = Vec::new();
         Ok(copy)
     }
@@ -642,7 +748,7 @@ impl WordCoauthor {
         }
         // Typing still in the draft is part of the newest action.
         self.flush(now_ms, step);
-        if !self.draft.is_empty() {
+        if !self.draft.is_empty() || !self.queue.is_empty() {
             return Err(self.refuse_history(HistoryError::Waiting));
         }
         for done in 0..count {
@@ -667,6 +773,14 @@ impl WordCoauthor {
             if redo { history.prepare_redo(state, me, author, &mut new_ids) } else { history.prepare_undo(state, me, author, &mut new_ids) }
         };
         let (entry, report) = prepared.map_err(|error| self.refuse_history(error))?;
+        let mut entry = entry;
+        let uploads = match self.name_entry(&mut entry, &before.doc) {
+            Ok(uploads) => uploads,
+            Err(error) => {
+                self.history = saved;
+                return Err(self.refuse_picture(error));
+            }
+        };
         let payload = match encode(&entry) {
             Ok(payload) => payload,
             Err(CoauthorError::OversizedPayload { .. }) => {
@@ -679,10 +793,12 @@ impl WordCoauthor {
             }
         };
         let makes_numbers = makes_numbers(&entry, &comments_before);
-        match self.local(&entry, payload, makes_numbers, now_ms) {
-            Ok(sent) => {
-                step.send.extend(sent.send);
-                if let Some(own) = self.own.back_mut() {
+        match self.send_content(&entry, payload, uploads, makes_numbers, now_ms, step) {
+            Ok(queued) => {
+                if let Some(waiting) = self.queue.back_mut().filter(|_| queued) {
+                    waiting.undo = true;
+                    waiting.history = saved.clone();
+                } else if let Some(own) = self.own.back_mut() {
                     own.undo = true;
                 }
             }
@@ -695,7 +811,8 @@ impl WordCoauthor {
                 return Err(error.into());
             }
         }
-        self.history.finish(&entry, &before, self.editor.state());
+        let after = self.projected.as_deref().unwrap_or_else(|| self.editor.state());
+        self.history.finish(&entry, &before, after);
         if report.left > 0 || report.parts > 0 {
             self.notices.push(LiveNotice::UndoLeft { blocks: report.left, parts: report.parts });
         }
@@ -807,18 +924,24 @@ impl WordCoauthor {
             return Err(LocalError::NotLive.into());
         }
         self.flush(now_ms, step);
-        let shared_comments_before: Vec<u32> = self.editor.state().doc.comments.keys().copied().collect();
+        let shared_comments_before: Vec<u32> = self.view().doc.comments.keys().copied().collect();
         let built = {
-            let (client, state) = (&mut self.client, self.editor.state());
-            build_entry(state, &session.doc, &change, &session.author, me, &mut |count| client.new_ids(count))
+            let (client, state) = (&mut self.client, self.projected.as_deref().unwrap_or_else(|| self.editor.state()));
+            build_blocks(state, &session.doc, &change, &session.author, me, &mut |count| client.new_ids(count))
         };
-        let entry = match built {
-            Ok(entry) => entry,
+        let built = built.and_then(|mut blocks| {
+            let state = self.projected.as_deref().unwrap_or_else(|| self.editor.state());
+            let pictures = name_pictures(state, &mut blocks, &|key| session.doc.media.get(key).cloned())?;
+            Ok((Entry::Blocks(Box::new(blocks)), pictures))
+        });
+        let (entry, pictures) = match built {
+            Ok(built) => built,
             Err(error) => {
                 self.put_back(session, before_doc, before_sel);
-                return Err(error.into());
+                return Err(self.refuse_picture(error));
             }
         };
+        let uploads = self.keep_pictures(pictures);
         let payload = match encode(&entry) {
             Ok(payload) => payload,
             Err(CoauthorError::OversizedPayload { .. }) => {
@@ -831,17 +954,14 @@ impl WordCoauthor {
             }
         };
         let makes_numbers = makes_numbers(&entry, &shared_comments_before);
-        let before_state = self.editor.state().clone();
-        match self.local(&entry, payload, makes_numbers, now_ms) {
-            Ok(sent) => {
-                step.send.extend(sent.send);
-                self.history.record(action_from_applied(&label, &entry, &before_state, self.editor.state()));
-                // The entry names its new pictures by hash; their bytes travel beside the log.
-                for key in &change.media_added {
-                    if let Some(bytes) = session.doc.media.get(key) {
-                        let media = crate::build::media_ref(bytes);
-                        self.uploads.push((media.sha256, media.mime, bytes.clone()));
-                    }
+        let before_state = self.view().clone();
+        match self.send_content(&entry, payload, uploads, makes_numbers, now_ms, step) {
+            Ok(queued) => {
+                let history = queued.then(|| self.history.clone());
+                let after = self.projected.as_deref().unwrap_or_else(|| self.editor.state());
+                self.history.record(action_from_applied(&label, &entry, &before_state, after));
+                if let Some((waiting, history)) = self.queue.back_mut().zip(history) {
+                    waiting.history = history;
                 }
             }
             Err(LocalError::TooLarge) => {
@@ -858,15 +978,15 @@ impl WordCoauthor {
         for id in &touched {
             self.draft.remove(*id);
         }
-        for id in self.editor.state().holds.held_by(me) {
+        for id in self.view().holds.held_by(me) {
             if touched.contains(&id) || !self.last_edit.contains_key(&id) {
                 self.last_edit.insert(id, now_ms);
             }
         }
         // The applied entry has the command's own structure, so the selection stays as it is.
-        let doc = self.draft.overlay(self.editor.state());
+        let doc = self.to_show();
         let sel = Selection { anchor: doc.clamp(&session.sel.anchor), focus: doc.clamp(&session.sel.focus) };
-        let ids = self.editor.state().ids.clone();
+        let ids = self.view().ids.clone();
         self.set_shown(session, doc, ids, sel);
         log::debug!(target: "wordcraft_coauthor", "change found and applied in {:?}", started.elapsed());
         Ok(())
@@ -887,7 +1007,7 @@ impl WordCoauthor {
     fn draftable(&self, change: &Change, command: Option<&str>) -> bool {
         let Some(me) = self.me() else { return false };
         let typing = command.is_some_and(|id| TYPING.contains(&id));
-        let numbers_waiting = self.numbers_waiting();
+        let numbers_waiting = self.numbers_waiting() || !self.queue.is_empty();
         if !(typing || numbers_waiting) {
             return false;
         }
@@ -910,7 +1030,7 @@ impl WordCoauthor {
         let mut size = self.draft.size();
         for op in ops {
             let BlockOp::Replace { id, block, table_structure: false } = op else { return false };
-            if block.as_para().is_none() || self.editor.state().holds.holder(*id) != Some(me) || has_revisions(block) {
+            if block.as_para().is_none() || self.view().holds.holder(*id) != Some(me) || has_revisions(block) {
                 return false;
             }
             size = size.saturating_add(block_size(block));
@@ -925,7 +1045,8 @@ impl WordCoauthor {
 
     /// Sends the draft as one entry, unless it must wait for an own entry's numbers.
     fn flush(&mut self, now_ms: u64, step: &mut Step) {
-        if self.draft.is_empty() || self.numbers_waiting() || self.client.phase() != Phase::Live || !self.client.can_edit() {
+        let waits = self.numbers_waiting() || !self.queue.is_empty();
+        if self.draft.is_empty() || waits || self.client.phase() != Phase::Live || !self.client.can_edit() {
             return;
         }
         let Some(me) = self.me() else { return };
@@ -933,10 +1054,15 @@ impl WordCoauthor {
         let (change, _) = find_changes(&self.editor.state().doc, &doc, &self.editor.state().ids);
         let built = {
             let (client, state) = (&mut self.client, self.editor.state());
-            build_entry(state, &doc, &change, &self.author, me, &mut |count| client.new_ids(count))
+            build_blocks(state, &doc, &change, &self.author, me, &mut |count| client.new_ids(count))
         };
-        let entry = match built {
-            Ok(entry) => entry,
+        let built = built.and_then(|blocks| {
+            let mut entry = Entry::Blocks(Box::new(blocks));
+            let uploads = self.name_entry(&mut entry, &doc)?;
+            Ok((entry, uploads))
+        });
+        let (entry, uploads) = match built {
+            Ok(built) => built,
             Err(error) => {
                 log::warn!(target: "wordcraft_coauthor", "the draft could not be made into an entry: {error}");
                 return;
@@ -950,10 +1076,14 @@ impl WordCoauthor {
             }
         };
         let before_state = self.editor.state().clone();
-        if let Ok(sent) = self.local(&entry, payload, false, now_ms) {
-            step.send.extend(sent.send);
+        if let Ok(queued) = self.send_content(&entry, payload, uploads, false, now_ms, step) {
             let label = self.draft_label.take().unwrap_or_else(|| TYPING_LABEL.to_owned());
-            self.history.record(action_from_applied(&label, &entry, &before_state, self.editor.state()));
+            let history = queued.then(|| self.history.clone());
+            let after = self.projected.as_deref().unwrap_or_else(|| self.editor.state());
+            self.history.record(action_from_applied(&label, &entry, &before_state, after));
+            if let Some((waiting, history)) = self.queue.back_mut().zip(history) {
+                waiting.history = history;
+            }
             let last = self.draft.last_edit_ms();
             for id in self.draft.ids().collect::<Vec<_>>() {
                 self.last_edit.insert(id, last);
@@ -964,8 +1094,216 @@ impl WordCoauthor {
         }
     }
 
+    /// The shared state with the entries waiting for their pictures on top.
+    fn view(&self) -> &SharedState {
+        self.projected.as_deref().unwrap_or_else(|| self.editor.state())
+    }
+
+    /// The document to show: [`Self::view`] with the draft on top and the pictures kept here.
+    fn to_show(&self) -> Document {
+        let view = self.view();
+        let mut doc = self.draft.overlay(view);
+        self.pictures.fill(&mut doc, &mut view.missing_media.clone());
+        doc
+    }
+
+    /// Puts the waiting entries on the shared state again, after it changed. A number another
+    /// person took first is chosen again, in the draft and history too (D480).
+    fn rebuild_projected(&mut self) {
+        let Some(me) = self.me().filter(|_| !self.queue.is_empty()) else {
+            self.projected = None;
+            return;
+        };
+        let mut state = self.editor.state().clone();
+        for waiting in &mut self.queue {
+            if let (Entry::Blocks(blocks), Some(was)) = (&waiting.entry, waiting.numbers.as_mut()) {
+                let now = settle_numbers(&state, blocks);
+                if now != *was {
+                    let delta = delta(was, &now);
+                    self.draft.renumber(&delta);
+                    self.history.renumber(&delta);
+                    *was = now;
+                }
+            }
+            // One that no longer applies shows nothing; the room's answer to it says why.
+            let _ = apply(&mut state, &waiting.entry, Applying { participant: me, stamp_ms: None });
+        }
+        self.projected = Some(Box::new(state));
+    }
+
+    /// Names the pictures of a `blocks` entry that was not built from the session, its bytes
+    /// found in `doc`, the store or the shared document; returns those to upload.
+    fn name_entry(&mut self, entry: &mut Entry, doc: &Document) -> Result<BTreeSet<String>, CoauthorError> {
+        let Entry::Blocks(blocks) = entry else { return Ok(BTreeSet::new()) };
+        let state = self.editor.state();
+        let pictures = name_pictures(state, blocks, &|key| {
+            doc.media.get(key).or_else(|| state.doc.media.get(key)).cloned().or_else(|| self.sources().bytes(key))
+        })?;
+        Ok(self.keep_pictures(pictures))
+    }
+
+    /// Keeps the bytes of the pictures an entry brings in, and asks for the upload of those the
+    /// room may not have; returns the ones the entry must wait for.
+    fn keep_pictures(&mut self, pictures: Vec<Picture>) -> BTreeSet<String> {
+        let mut needs = BTreeSet::new();
+        for (media, bytes) in pictures {
+            let Some(bytes) = bytes else { continue };
+            self.pictures.add(bytes.clone());
+            let shared = self.editor.state();
+            let key = media.key();
+            // What the room's own entries or base already name is kept there.
+            if self.stored.contains(&media.sha256) || shared.missing_media.contains_key(&key) || shared.doc.media.contains_key(&key) {
+                continue;
+            }
+            if !self.uploading.contains_key(&media.sha256) {
+                self.uploading.insert(media.sha256.clone(), media.mime.clone());
+                self.uploads.push((media.sha256.clone(), media.mime, bytes));
+            }
+            needs.insert(media.sha256);
+        }
+        needs
+    }
+
+    fn refuse_picture(&mut self, error: CoauthorError) -> WordLiveError {
+        match error {
+            CoauthorError::OversizedPicture => self.refuse(LiveNotice::PictureTooLarge),
+            error => error.into(),
+        }
+    }
+
+    /// Sends a content entry, or queues it behind the pictures it or an earlier one waits for;
+    /// `true` when queued. Either way it shows at once.
+    fn send_content(
+        &mut self,
+        entry: &Entry,
+        payload: String,
+        needs: BTreeSet<String>,
+        makes_numbers: bool,
+        now_ms: u64,
+        step: &mut Step,
+    ) -> Result<bool, LocalError> {
+        if needs.is_empty() && self.queue.is_empty() {
+            step.send.extend(self.local(entry, payload, makes_numbers, None, now_ms)?.send);
+            return Ok(false);
+        }
+        let Some(me) = self.me().filter(|_| self.client.phase() == Phase::Live) else { return Err(LocalError::NotLive) };
+        if !self.client.can_edit() {
+            return Err(LocalError::ReadOnly);
+        }
+        // Hold what the entry changes meanwhile, so nobody else starts on it.
+        if let Entry::Blocks(blocks) = entry {
+            let shared = self.editor.state();
+            let take: Vec<BlockId> =
+                blocks.holds.iter().copied().filter(|id| shared.ids.locate(*id).is_some() && shared.holds.holder(*id) != Some(me)).collect();
+            if !take.is_empty() && self.send_entry(&Entry::Hold { blocks: take.clone() }, now_ms, step) {
+                for id in take {
+                    self.last_edit.insert(id, now_ms);
+                }
+            }
+        }
+        let numbers = match entry {
+            Entry::Blocks(blocks) if makes_numbers => Some(settle_numbers(self.view(), blocks)),
+            _ => None,
+        };
+        self.queue.push_back(Queued { entry: entry.clone(), payload, needs, makes_numbers, numbers, undo: false, history: self.history.clone() });
+        self.rebuild_projected();
+        Ok(true)
+    }
+
+    /// Sends the waiting entries whose pictures are all stored, in order.
+    fn drain(&mut self, now_ms: u64, step: &mut Step) {
+        let mut sent_any = false;
+        while self.client.phase() == Phase::Live
+            && self.client.can_edit()
+            && self.queue.front().is_some_and(|q| q.needs.iter().all(|sha256| self.stored.contains(sha256)))
+        {
+            let Some(waiting) = self.queue.pop_front() else { break };
+            match self.local(&waiting.entry, waiting.payload.clone(), waiting.makes_numbers, waiting.numbers.clone(), now_ms) {
+                Ok(sent) => {
+                    step.send.extend(sent.send);
+                    if let Some(own) = self.own.back_mut() {
+                        own.undo = waiting.undo;
+                    }
+                    sent_any = true;
+                }
+                Err(LocalError::NotLive | LocalError::ReadOnly) => {
+                    self.queue.push_front(waiting);
+                    break;
+                }
+                Err(error) => {
+                    log::warn!(target: "wordcraft_coauthor", "a waiting entry could not be sent: {error}");
+                    self.history = waiting.history;
+                    self.notices.push(LiveNotice::TooLarge);
+                    self.behind = true;
+                    self.abandon_queue();
+                }
+            }
+        }
+        if sent_any {
+            self.renumber_draft();
+            self.rebuild_projected();
+        }
+    }
+
+    /// The upload of `sha256` failed: takes back every waiting entry that needs it, and those
+    /// made on top of them.
+    fn take_back(&mut self, sha256: &str) {
+        let Some(first) = self.queue.iter().position(|q| q.needs.contains(sha256) || names_picture(&q.entry, sha256)) else { return };
+        let later = self.queue.split_off(first);
+        if let Some(waiting) = later.front() {
+            self.history = waiting.history.clone();
+        }
+        let me = self.me().unwrap_or_default();
+        let mut state = self.editor.state().clone();
+        for waiting in &self.queue {
+            let _ = apply(&mut state, &waiting.entry, Applying { participant: me, stamp_ms: None });
+        }
+        for waiting in later {
+            let applying = Applying { participant: me, stamp_ms: None };
+            if !waiting.needs.contains(sha256) && !names_picture(&waiting.entry, sha256) && apply(&mut state, &waiting.entry, applying).effect.is_ok()
+            {
+                self.queue.push_back(waiting);
+            }
+        }
+        self.drop_draft_with(|block| block_refs(block).media.iter().any(|key| recorded_hash(key) == Some(sha256)));
+        self.rebuild_projected();
+    }
+
+    /// Gives up the waiting entries: they cannot be sent any more.
+    fn abandon_queue(&mut self) {
+        if self.queue.is_empty() {
+            return;
+        }
+        // Undo forgets what never reached the room.
+        if let Some(first) = self.queue.front() {
+            self.history = first.history.clone();
+        }
+        let unstored: BTreeSet<String> = self.uploading.keys().cloned().collect();
+        self.drop_draft_with(|block| block_refs(block).media.iter().any(|key| recorded_hash(key).is_some_and(|h| unstored.contains(h))));
+        for waiting in std::mem::take(&mut self.queue) {
+            let text = entry_text(&waiting.entry);
+            if !text.is_empty() {
+                self.notices.push(LiveNotice::NotKept { text });
+            }
+        }
+        self.projected = None;
+        self.behind = true;
+    }
+
+    /// Drops the draft blocks `lost` picks, telling the person their text.
+    fn drop_draft_with(&mut self, lost: impl Fn(&Block) -> bool) {
+        let state = self.editor.state();
+        let shown = self.draft.overlay(state);
+        let gone: Vec<BlockId> = self.draft.ids().filter(|id| crate::apply::block_at(&shown, &state.ids, *id).is_some_and(|b| lost(b))).collect();
+        for id in gone {
+            if let Some(block) = self.draft.remove(id) {
+                self.notices.push(LiveNotice::NotKept { text: block.as_para().map(|p| p.plain_text()).unwrap_or_default() });
+            }
+        }
+    }
+
     /// Hands an entry to the client, shown at once, and remembers it until it settles.
-    fn local(&mut self, entry: &Entry, payload: String, makes_numbers: bool, now_ms: u64) -> Result<Step, LocalError> {
+    fn local(&mut self, entry: &Entry, payload: String, makes_numbers: bool, was: Option<Renumber>, now_ms: u64) -> Result<Step, LocalError> {
         // The client numbers its entries from 1, one per entry it accepts.
         let local = self.next_local;
         let key = matches!(entry, Entry::Blocks(_)).then_some(local);
@@ -980,7 +1318,7 @@ impl WordCoauthor {
             }
         };
         self.next_local = local.saturating_add(1);
-        let numbers = if makes_numbers { key.and_then(|k| self.editor.own_result(k)).map(|r| r.numbers.clone()) } else { None };
+        let numbers = if makes_numbers { was.or_else(|| key.and_then(|k| self.editor.own_result(k)).map(|r| r.numbers.clone())) } else { None };
         self.own.push_back(OwnSent { key, numbers, told: false, undo: false });
         let alive = match entry {
             Entry::Hold { .. } | Entry::Keep => true,
@@ -996,8 +1334,10 @@ impl WordCoauthor {
     /// Sends a hold, release or keep; failures (offline, read only) are left for the next tick.
     fn send_entry(&mut self, entry: &Entry, now_ms: u64, step: &mut Step) -> bool {
         let Ok(payload) = encode(entry) else { return false };
-        match self.local(entry, payload, false, now_ms) {
+        match self.local(entry, payload, false, None, now_ms) {
             Ok(sent) => {
+                // What is held changed under the waiting entries.
+                self.rebuild_projected();
                 step.send.extend(sent.send);
                 true
             }
@@ -1010,6 +1350,7 @@ impl WordCoauthor {
         if self.client.phase() != Phase::Live || !self.client.can_edit() {
             return;
         }
+        self.drain(now_ms, step);
         let caret_left_draft = self.draft.ids().any(|id| Some(id) != self.caret);
         if self.draft.due(now_ms, TYPING_SEND_MS) || caret_left_draft {
             self.flush(now_ms, step);
@@ -1022,7 +1363,8 @@ impl WordCoauthor {
             let left = self.caret.is_some() && self.caret != Some(*id);
             // While an own entry's numbers may still change, the paragraphs that name them stay
             // held, so typing there waits in the draft (D480).
-            if (idle || left) && !self.draft.contains(*id) && !self.numbers_waiting() {
+            // Nothing is let go while an entry waits for its pictures.
+            if (idle || left) && !self.draft.contains(*id) && !self.numbers_waiting() && self.queue.is_empty() {
                 release.push(*id);
             }
         }
@@ -1094,6 +1436,7 @@ impl WordCoauthor {
         }
         self.behind = true;
         self.renumber_draft();
+        self.rebuild_projected();
         let mut returned: Option<usize> = None;
         for event in &step.events {
             match event {
@@ -1130,9 +1473,18 @@ impl WordCoauthor {
                         .ok();
                     self.own.clear();
                     self.editor.forget_all_own();
+                    self.queue.clear();
+                    self.uploading.clear();
+                    self.uploads.clear();
+                    self.projected = None;
                 }
                 Event::Returned { .. } => returned = Some(0),
-                Event::AccessChanged { can_edit } => self.notices.push(LiveNotice::ReadOnly { read_only: !can_edit }),
+                Event::AccessChanged { can_edit } => {
+                    self.notices.push(LiveNotice::ReadOnly { read_only: !can_edit });
+                    if !can_edit {
+                        self.abandon_queue();
+                    }
+                }
                 Event::ChangesPaused { entries, bytes } => {
                     if !std::mem::replace(&mut self.paused_told, true) {
                         self.notices.push(LiveNotice::Paused { entries: *entries, bytes: *bytes });
@@ -1196,7 +1548,7 @@ impl WordCoauthor {
     /// Drops draft blocks the person no longer holds, and tells them what text they lost.
     fn reconcile_draft(&mut self) {
         let me = self.me();
-        let state = self.editor.state();
+        let state = self.view();
         let gone: Vec<BlockId> =
             self.draft.ids().filter(|id| me.is_none() || state.holds.holder(*id) != me || state.ids.locate(*id).is_none()).collect();
         for id in gone {
@@ -1208,7 +1560,7 @@ impl WordCoauthor {
             }
             // An own entry still waiting may already have had no effect on this block: a lost
             // race or a stale hold is final without the stamp, so it is told now, once.
-            let mut lost = Lost { winner: self.editor.state().holds.holder(id), text, race: false };
+            let mut lost = Lost { winner: self.view().holds.holder(id), text, race: false };
             for sent in self.own.iter_mut().filter(|sent| !sent.told) {
                 let Some(failed) = sent.key.and_then(|key| self.editor.own_result(key)).and_then(|r| r.lost.as_ref()) else { continue };
                 if failed.block == id {
@@ -1244,6 +1596,50 @@ fn failure(error: &CoauthorError) -> CheckpointFailure {
 struct CheckpointFailures {
     told: BTreeSet<CheckpointFailure>,
     waiting: Vec<LiveNotice>,
+    /// Pictures a checkpoint lacked, to be fetched again, by SHA-256.
+    wanted: BTreeSet<String>,
+}
+
+/// Where a checkpoint finds pictures the document lacks: the store, then the host's source.
+struct Sources<'a> {
+    pictures: &'a MediaStore,
+    other: Option<&'a dyn MediaSource>,
+}
+
+impl MediaSource for Sources<'_> {
+    fn bytes(&self, key: &str) -> Option<Arc<Vec<u8>>> {
+        self.pictures.bytes(key).or_else(|| self.other.and_then(|source| source.bytes(key)))
+    }
+}
+
+/// Whether a block the entry sends shows the picture with this SHA-256.
+fn names_picture(entry: &Entry, sha256: &str) -> bool {
+    let Entry::Blocks(blocks) = entry else { return false };
+    let sent = blocks.containers.iter().flat_map(|c| &c.ops).flat_map(|op| match op {
+        Op::Replace { block, .. } => vec![&block.block],
+        Op::Insert { blocks, .. } => blocks.iter().map(|(_, b)| &b.block).collect(),
+        Op::Remove { .. } => Vec::new(),
+    });
+    sent.chain(blocks.parts_created.iter().flat_map(|p| p.blocks.iter().map(|(_, b)| &b.block)))
+        .any(|block| block_refs(block).media.iter().any(|key| recorded_hash(key) == Some(sha256)))
+}
+
+/// The text of the paragraphs an entry sends, for the person to copy back.
+fn entry_text(entry: &Entry) -> String {
+    let Entry::Blocks(blocks) = entry else { return String::new() };
+    let lines: Vec<String> = blocks
+        .containers
+        .iter()
+        .flat_map(|c| &c.ops)
+        .flat_map(|op| match op {
+            Op::Replace { block, .. } => vec![&block.block],
+            Op::Insert { blocks, .. } => blocks.iter().map(|(_, b)| &b.block).collect(),
+            Op::Remove { .. } => Vec::new(),
+        })
+        .filter_map(|block| block.as_para().map(|p| p.plain_text()))
+        .filter(|line| !line.is_empty())
+        .collect();
+    lines.join("\n")
 }
 
 /// Why an undo or redo sent had no effect: what it would put back changed before it arrived.

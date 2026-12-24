@@ -16,6 +16,8 @@ pub enum CoauthorError {
     Identity(#[from] IdError),
     #[error("document: {0}")]
     Docx(String),
+    #[error("a picture is over the room's limit")]
+    OversizedPicture,
     #[error("the bytes of picture {0} have not arrived")]
     MissingMedia(String),
 }

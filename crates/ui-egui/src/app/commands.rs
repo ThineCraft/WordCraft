@@ -224,6 +224,7 @@ impl WordApp {
     /// is a password for a document edited together.
     fn copy_save(&self, id: &str, name: &str, params: &Value) -> Result<bool, String> {
         refuse_live_password(self.live.is_some(), id, params)?;
+        refuse_unfetched_pictures(self.live.is_some(), id, &self.session.doc)?;
         let as_copy = params.get("copy").and_then(Value::as_bool) == Some(true);
         if !as_copy {
             return Ok(false);
@@ -1350,6 +1351,22 @@ impl WordApp {
 fn refuse_live_password(live: bool, id: &str, params: &Value) -> Result<(), String> {
     let sets_password = matches!(id, "file.save" | "file.saveAs") && params.get("password").is_some_and(|v| !v.is_null());
     if live && sets_password { Err(tl!("A document edited together can't be given a password.").to_string()) } else { Ok(()) }
+}
+
+/// A picture added in a live room shows before its bytes arrive; a Save then would leave it out of
+/// the file, so it is refused until they are here.
+fn refuse_unfetched_pictures(live: bool, id: &str, doc: &wordcraft_doc::Document) -> Result<(), String> {
+    if !live || !matches!(id, "file.save" | "file.saveAs") {
+        return Ok(());
+    }
+    let waiting = doc
+        .body
+        .iter()
+        .chain(doc.parts.values().flat_map(|part| &part.blocks))
+        .flat_map(|block| wordcraft_doc::edit::block_refs(block).media)
+        .chain(doc.settings.page_picture.iter().map(|picture| picture.media.clone()))
+        .any(|key| key.starts_with("sha256-") && !doc.media.contains_key(&key));
+    if waiting { Err(tl!("A picture is still on its way. Try saving again in a moment.").to_string()) } else { Ok(()) }
 }
 
 /// The document a Save writes in a live room: a copy with the save's stamps (modified, created

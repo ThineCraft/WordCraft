@@ -15,11 +15,11 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use wordcraft_coauthor::{
     CheckpointFailure, IDLE_RELEASE_MS, LiveNotice, MediaHashes, SaveStamp, SharedState, TicketAnswer, WordCheckpoint, checkpoint_bytes, fingerprint,
-    save_stamp,
+    media_key, save_stamp,
 };
 use wordcraft_doc::{Block, CharProps, Comment, Document, InlineObject, Paragraph, Part, PartKind, Revision, RevisionKind, para_block};
 
-use crate::support::{DeterministicServer, Ed, T0, agree, base, body, para, room_on, settle, text_of};
+use crate::support::{DeterministicServer, Ed, T0, agree, base, body, para, room_on, settle, text_of, uploaded};
 use wordcraft_engine::{Selection, Session};
 
 /// A PNG's signature and a few more bytes: enough to be carried as a picture.
@@ -394,12 +394,13 @@ fn a_joiner_of_a_file_from_elsewhere_holds_what_a_veteran_holds() {
 #[test]
 fn a_live_picture_is_supplied_to_the_checkpoint_and_keeps_its_key() {
     let hash: String = Sha256::digest(PICTURE).iter().map(|b| format!("{b:02x}")).collect();
-    let key = format!("sha256-{hash}");
+    let key = media_key(&hash, "image/png");
     let (mut server, mut eds) = room_on(&base(), &["Ana", "Ben"]);
     eds[0].s.doc.media.insert(key.clone(), Arc::new(PICTURE.to_vec()));
     eds[0].s.doc.body[1] = picture_para("beta paragraph", &key);
     let ana = &mut eds[0];
-    let step = ana.co.sync_outside(&mut ana.s, 1_000).expect("a direct edit is shared");
+    let mut step = ana.co.sync_outside(&mut ana.s, 1_000).expect("a direct edit is shared");
+    step.send.extend(uploaded(ana, 1_000));
     server.share(&mut eds, 0, &step.send, T0, 1_000);
     let at = server.head();
     assert!(eds[1].co.checkpoint(at).is_err(), "the bytes have not arrived");
@@ -430,15 +431,18 @@ fn a_cut_picture_and_a_key_that_cleans_to_another_leave_the_room_alike() {
     doc.body[1] = picture_para("beta paragraph", "ab.png");
     doc.body[2] = picture_para("gamma paragraph", "cut.png");
     let (mut server, mut eds) = room_on(&doc, &["Ana", "Ben"]);
-    // Ana cuts one picture and adds another whose key cleans to the name `ab.png`.
+    // Ana cuts one picture and adds another whose key cleans to the name `ab.png`; added live, it
+    // goes under its hash.
+    let second_key = || media_key(&Sha256::digest(SECOND).iter().map(|b| format!("{b:02x}")).collect::<String>(), "image/png");
     eds[0].s.doc.body[2] = para("gamma paragraph");
     eds[0].s.doc.media.insert("a~b.png".to_owned(), Arc::new(SECOND.to_vec()));
     eds[0].s.doc.body[3] = picture_para("delta paragraph", "a~b.png");
     let ana = &mut eds[0];
-    let step = ana.co.sync_outside(&mut ana.s, 1_000).expect("a direct edit is shared");
+    let mut step = ana.co.sync_outside(&mut ana.s, 1_000).expect("a direct edit is shared");
+    step.send.extend(uploaded(ana, 1_000));
     server.share(&mut eds, 0, &step.send, T0, 1_000);
     for ed in &mut eds {
-        ed.co.set_media_source(Box::new(BTreeMap::from([("a~b.png".to_owned(), Arc::new(SECOND.to_vec()))])));
+        ed.co.set_media_source(Box::new(BTreeMap::from([(second_key(), Arc::new(SECOND.to_vec()))])));
     }
     let at = server.head();
     assert!(eds[0].co.shared().media.contains_key("cut.png"), "the veteran still has the cut picture");
@@ -447,8 +451,8 @@ fn a_cut_picture_and_a_key_that_cleans_to_another_leave_the_room_alike() {
     let mut joiner = Ed::from_checkpoint(&cps[0], "Cy");
     server.join_at(&mut joiner, at.0, 2_000);
     let keys = |ed: &Ed| ed.co.shared().media.keys().cloned().collect::<Vec<_>>();
-    assert_eq!(keys(&joiner), ["ab.png", "a~b.png"]);
-    assert_eq!(joiner.co.shared().media["a~b.png"].as_slice(), SECOND);
+    assert_eq!(keys(&joiner), ["ab.png".to_owned(), second_key()]);
+    assert_eq!(joiner.co.shared().media[&second_key()].as_slice(), SECOND);
     assert_eq!(joiner.co.shared().media["ab.png"].as_slice(), PICTURE);
     assert_eq!(joiner.co.shared().body, eds[0].co.shared().body);
     assert_same(&cps[0], &joiner.co.checkpoint(at).expect("the joiner writes it"));
@@ -504,7 +508,8 @@ fn a_checkpoint_that_fails_tells_the_person_once() {
     eds[0].s.doc.media.insert(key.clone(), Arc::new(PICTURE.to_vec()));
     eds[0].s.doc.body[1] = picture_para("beta paragraph", &key);
     let ana = &mut eds[0];
-    let step = ana.co.sync_outside(&mut ana.s, 1_000).expect("a direct edit is shared");
+    let mut step = ana.co.sync_outside(&mut ana.s, 1_000).expect("a direct edit is shared");
+    step.send.extend(uploaded(ana, 1_000));
     server.share(&mut eds, 0, &step.send, T0, 1_000);
     let at = server.head();
     eds[1].notices();
@@ -532,13 +537,17 @@ fn a_block_made_live_is_written_alike_after_changes_before_it() {
     eds[0].s.doc.media.insert("early.png".to_owned(), Arc::new(PICTURE.to_vec()));
     eds[0].s.doc.body[0] = picture_para("alpha paragraph", "early.png");
     let ana = &mut eds[0];
-    let step = ana.co.sync_outside(&mut ana.s, 60_000).expect("a direct edit is shared");
+    let mut step = ana.co.sync_outside(&mut ana.s, 60_000).expect("a direct edit is shared");
+    step.send.extend(uploaded(ana, 60_000));
     server.share(&mut eds, 0, &step.send, T0 + 60_000, 60_000);
     run(&mut server, &mut eds, 1, body(1, 0), "review.trackChanges", json!({}), 80_000);
     run(&mut server, &mut eds, 1, body(1, 0), "text.insert", json!({"text": "tracked "}), 100_000);
     run(&mut server, &mut eds, 1, body(2, 0), "review.newComment", json!({"text": "before the drawing"}), 120_000);
     for ed in &mut eds {
-        ed.co.set_media_source(Box::new(BTreeMap::from([("early.png".to_owned(), Arc::new(PICTURE.to_vec()))])));
+        ed.co.set_media_source(Box::new(BTreeMap::from([(
+            media_key(&Sha256::digest(PICTURE).iter().map(|b| format!("{b:02x}")).collect::<String>(), "image/png"),
+            Arc::new(PICTURE.to_vec()),
+        )])));
     }
     let shared = eds[0].co.shared();
     assert_eq!(shared.comments.len(), 2, "comments");

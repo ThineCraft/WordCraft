@@ -166,6 +166,31 @@ fn a_save_in_a_live_room_stamps_a_copy() {
     assert!(app.run("file.save", json!({"password": "pw"})).is_err(), "a document edited together takes no password");
 }
 
+/// A picture still on its way from the room would be lost from the file, so the Save waits.
+#[test]
+fn a_save_waits_for_the_pictures_from_the_room() {
+    let files = Arc::new(ScriptedFiles::new().in_browser().saving_suggested());
+    let host = Host::builder(wordcraft_ui_egui::APP).files(files.clone()).build();
+    let mut app = app().with_host(Arc::new(host));
+    app.session
+        .run("insert.picture", &json!({"data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="}))
+        .unwrap();
+    let bytes = app.session.doc.media.values().next().cloned().unwrap();
+    let old = app.session.doc.media.keys().next().cloned().unwrap();
+    let key = format!("sha256-{}.png", "ab".repeat(32));
+    let maps = wordcraft_doc::edit::Renumber { media: [(old, key.clone())].into(), ..Default::default() };
+    for block in &mut app.session.doc.body {
+        wordcraft_doc::edit::renumber_block(Arc::make_mut(block), &maps);
+    }
+    app.session.doc.media.clear();
+    join(&mut app, true);
+    let refused = app.run("file.save", json!({})).expect_err("the picture has not arrived");
+    assert!(refused.contains("picture"), "{refused}");
+    app.session.doc.media.insert(key, bytes);
+    app.run("file.save", json!({})).unwrap();
+    assert!(files.requests().last().is_some_and(|r| r.file_name.is_some()), "the save goes once it is here");
+}
+
 /// Ben's colour: already readable on a white page, so it is drawn as it is.
 const BEN: Color32 = Color32::from_rgb(0x33, 0x66, 0x99);
 

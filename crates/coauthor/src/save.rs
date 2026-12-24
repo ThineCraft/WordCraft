@@ -37,7 +37,7 @@ pub fn save_stamp(state: &SharedState, at: Seq) -> SaveStamp {
 
 /// Where the bytes of pictures named by entries come from: pictures travel beside the log, and
 /// a checkpoint carries their bytes.
-pub trait MediaSource: Send {
+pub trait MediaSource: Send + Sync {
     /// The bytes of the picture with key `key`, if they are here.
     fn bytes(&self, key: &str) -> Option<Arc<Vec<u8>>>;
 }
