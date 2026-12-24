@@ -22,3 +22,6 @@ thiserror = { workspace = true }
 chrono = { workspace = true }
 log = { workspace = true }
 web-time = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test = "0.3"

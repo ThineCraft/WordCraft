@@ -5,4 +5,5 @@ mod entry;
 mod ids;
 mod renumber;
 mod room;
+mod save;
 mod support;

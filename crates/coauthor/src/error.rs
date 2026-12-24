@@ -16,6 +16,8 @@ pub enum CoauthorError {
     Identity(#[from] IdError),
     #[error("document: {0}")]
     Docx(String),
+    #[error("the bytes of picture {0} have not arrived")]
+    MissingMedia(String),
 }
 
 /// Why personal Undo or Redo did nothing.

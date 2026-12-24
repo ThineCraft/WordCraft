@@ -9,9 +9,11 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
-use collab_live::client::{Effect, Event, LiveClient, LiveConfig, LocalError, Mode, Phase, Stamp, Step};
-use protocol::live::{MAX_PAYLOAD_BYTES, RefusedReason};
+use collab_core::ids::Seq;
+use collab_live::client::{AgreedSnapshot, Effect, Event, LiveClient, LiveConfig, LocalError, Mode, Phase, Stamp, Step};
+use protocol::live::{AGREEMENT_EVERY, LiveBuild, LiveClientMsg, MAX_PAYLOAD_BYTES, MajorReason, RefusedReason};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use wordcraft_doc::edit::Renumber;
 use wordcraft_doc::{Block, Document, Pos};
 use wordcraft_engine::{Selection, Session};
@@ -19,9 +21,10 @@ use wordcraft_engine::{Selection, Session};
 use crate::draft::{Draft, block_size};
 use crate::editor::{CrashNote, LostText, WordLiveEditor};
 use crate::entry::{Entry, NumberingOp, map_revisions};
+use crate::save::checkpoint_of;
 use crate::{
-    BlockId, BlockOp, Change, CoauthorError, DocIds, HistoryError, Holds, LiveNotice, Participant, STALE_MS, SessionData, SharedState, WordLiveError,
-    build_entry, encode, find_changes, unshareable,
+    BlockId, BlockOp, Change, CoauthorError, DocIds, HistoryError, Holds, LiveNotice, MediaHashes, MediaSource, Participant, STALE_MS, SessionData,
+    SharedState, TicketAnswer, WordCheckpoint, WordLiveError, build_entry, encode, find_changes, fingerprint, unshareable,
 };
 
 /// Typing is sent at most this often (D477).
@@ -78,8 +81,8 @@ impl LiveBase<'_> {
             LiveBase::Empty => SharedState::from_base(Document::new()),
             LiveBase::File { bytes } => SharedState::from_base(read(bytes)?),
             LiveBase::Checkpoint { bytes, session_data, .. } => {
-                let doc = read(bytes)?;
-                let data = SessionData::decode(&doc, session_data)?;
+                let mut doc = read(bytes)?;
+                let data = SessionData::restore(&mut doc, session_data)?;
                 Ok(SharedState {
                     doc,
                     ids: Arc::new(data.ids),
@@ -151,13 +154,21 @@ pub struct WordCoauthor {
     author: String,
     /// The local number the client gives the next entry.
     next_local: u64,
+    /// The pictures hashed so far.
+    hashes: MediaHashes,
+    /// Where the bytes of pictures named by entries come from.
+    media: Option<Box<dyn MediaSource>>,
+    /// The person's old shown copy, written when the room archives an expired return, for the
+    /// archive ticket that follows.
+    archived: Option<WordCheckpoint>,
 }
 
 impl WordCoauthor {
     /// A live editor on `base`, with the join frame ready for the first [`Self::tick`].
     pub fn start(base: LiveBase<'_>, config: LiveConfig) -> Result<WordCoauthor, WordLiveError> {
         let state = base.state()?;
-        let mut client = LiveClient::new(config);
+        let build = if cfg!(target_arch = "wasm32") { LiveBuild::Browser } else { LiveBuild::Desktop };
+        let mut client = LiveClient::new(config).with_live_capabilities(true, build);
         let outbox = client.connected(0);
         let shown = state.doc.clone();
         let shown_ids = state.ids.clone();
@@ -180,6 +191,9 @@ impl WordCoauthor {
             shown_once: false,
             next_local: 1,
             author: String::new(),
+            hashes: MediaHashes::default(),
+            media: None,
+            archived: None,
         })
     }
 
@@ -199,8 +213,10 @@ impl WordCoauthor {
 
     /// Handles one frame from the room; call [`Self::show`] after it.
     pub fn receive(&mut self, frame: &str, now_ms: u64) -> Result<Step, WordLiveError> {
-        let step = self.client.receive(&mut self.editor, frame, now_ms)?;
+        let agreed = self.client.agreed_seq();
+        let mut step = self.client.receive(&mut self.editor, frame, now_ms)?;
         self.after_step(&step);
+        self.report_agreement(agreed, &mut step);
         Ok(self.outbox_first(step))
     }
 
@@ -216,8 +232,10 @@ impl WordCoauthor {
 
     /// The base is loaded; call [`Self::show`] after it.
     pub fn base_ready(&mut self, now_ms: u64) -> Result<Step, WordLiveError> {
-        let step = self.client.base_ready(&mut self.editor, now_ms)?;
+        let agreed = self.client.agreed_seq();
+        let mut step = self.client.base_ready(&mut self.editor, now_ms)?;
         self.after_step(&step);
+        self.report_agreement(agreed, &mut step);
         Ok(self.outbox_first(step))
     }
 
@@ -374,12 +392,82 @@ impl WordCoauthor {
         &self.editor.state().holds
     }
 
+    /// Where the bytes of pictures named by entries come from, for checkpoints.
+    pub fn set_media_source(&mut self, source: Box<dyn MediaSource>) {
+        self.media = Some(source);
+    }
+
+    /// The checkpoint at `at` of the agreed state, without anything shown that still waits.
+    pub fn checkpoint(&self, at: Seq) -> Result<WordCheckpoint, WordLiveError> {
+        let state = match self.client.agreed_snapshot(&self.editor, at)? {
+            AgreedSnapshot::Editor(editor) => editor.state(),
+            AgreedSnapshot::Saved(state) => state,
+        };
+        Ok(checkpoint_of(state, at, &self.hashes, self.media.as_deref())?)
+    }
+
+    /// Answers a checkpoint or verify ticket; `None` for any other event. What cannot be
+    /// written is answered with the `checkpoint_failed` frame.
+    pub fn answer_ticket(&self, event: &Event) -> Option<TicketAnswer> {
+        let (ticket, at, base, write, archive) = match event {
+            Event::CheckpointRequested { ticket, at, base, major } => {
+                (*ticket, *at, base.clone(), true, *major == Some(MajorReason::ReturningClientArchive))
+            }
+            Event::VerifyRequested { ticket, at, base } => (*ticket, *at, base.clone(), false, false),
+            _ => return None,
+        };
+        // An archive ticket keeps the person's old copy, never the agreed state.
+        let checkpoint = if archive {
+            self.archived.clone()
+        } else {
+            self.checkpoint(at).map_err(|error| log::warn!(target: "wordcraft_coauthor", "no checkpoint at {}: {error}", at.0)).ok()
+        };
+        let Some(checkpoint) = checkpoint else {
+            return Some(TicketAnswer::Failed { send: serde_json::to_string(&LiveClientMsg::CheckpointFailed { ticket }).ok() });
+        };
+        let ticket = ticket.to_string();
+        Some(if write {
+            TicketAnswer::Write { ticket, at, base, checkpoint }
+        } else {
+            let session_sha256 = Sha256::digest(&checkpoint.session_data).into();
+            TicketAnswer::Verify { ticket, at, sha256: checkpoint.sha256, session_sha256 }
+        })
+    }
+
     /// Keeps the crash note where it survives the editor stopping.
     pub fn set_crash_note(&mut self, note: CrashNote) {
         self.editor.set_crash_note(note);
     }
 
     // ---------------------------------------------------------------------------------------
+
+    /// Reports the fingerprint when the agreed state has just reached a multiple of
+    /// [`AGREEMENT_EVERY`]: the room compares editors' reports there and resyncs one that
+    /// disagrees. A catch-up that passes over one in a single step does not report it.
+    fn report_agreement(&self, before: Seq, step: &mut Step) {
+        let at = self.client.agreed_seq();
+        if at == before || at.0 == 0 || !at.0.is_multiple_of(AGREEMENT_EVERY) || !self.client.can_edit() {
+            return;
+        }
+        let Ok(snapshot) = self.client.agreed_snapshot(&self.editor, at) else { return };
+        let state = match snapshot {
+            AgreedSnapshot::Editor(editor) => editor.state(),
+            AgreedSnapshot::Saved(state) => state,
+        };
+        if let Ok(frame) = self.client.fingerprint(at, fingerprint(&state.doc, &self.hashes)) {
+            step.send.push(frame);
+        }
+    }
+
+    /// The copy the person sees now, waiting changes included. It carries no session data: the
+    /// room keeps it below the current file and never loads it as a base.
+    fn shown_copy(&self) -> Result<WordCheckpoint, CoauthorError> {
+        let mut shown = self.editor.state().clone();
+        shown.doc = self.draft.overlay(&shown);
+        let mut copy = checkpoint_of(&shown, self.client.agreed_seq(), &self.hashes, self.media.as_deref())?;
+        copy.session_data = Vec::new();
+        Ok(copy)
+    }
 
     /// Puts the kept frames ahead of `step`'s, so entries leave in the order the client numbered
     /// them: the room refuses a local number lower than one it already stored.
@@ -791,6 +879,8 @@ impl WordCoauthor {
                     }
                 }
                 Event::ArchiveReturn { .. } => {
+                    self.archived =
+                        self.shown_copy().map_err(|error| log::warn!(target: "wordcraft_coauthor", "the old copy could not be kept: {error}")).ok();
                     self.own.clear();
                     self.editor.forget_all_own();
                 }

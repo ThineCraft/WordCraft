@@ -11,10 +11,13 @@ mod draft;
 mod editor;
 mod entry;
 mod error;
+mod fingerprint;
 mod holds;
 mod ids;
 mod notice;
 mod renumber;
+mod restore;
+mod save;
 mod session_data;
 
 pub use apply::{Applied, Applying, NoEffect, SharedState, apply};
@@ -30,9 +33,11 @@ pub use entry::{
     WireBlock, decode, encode,
 };
 pub use error::{CoauthorError, HistoryError, WordLiveError};
+pub use fingerprint::{MediaHashes, fingerprint};
 pub use holds::{Holds, STALE_MS};
 pub use ids::{Container, DocIds};
 pub use notice::LiveNotice;
+pub use save::{MediaSource, SaveStamp, TicketAnswer, WordCheckpoint, checkpoint_bytes, save_stamp};
 pub use session_data::{MAX_SESSION_DATA_BYTES, SessionData};
 
 /// A person's number in the live room.

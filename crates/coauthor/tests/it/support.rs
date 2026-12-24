@@ -5,10 +5,10 @@
 use std::sync::Arc;
 
 use collab_core::ids::{ClientId, Seq};
-use collab_live::client::{Event, LiveConfig, Phase};
+use collab_live::client::{Event, LiveConfig, Phase, Stamp};
 use protocol::live::{LiveClientMsg, LocalNo};
 use serde_json::{Value, json};
-use wordcraft_coauthor::{Entry, LiveBase, LiveNotice, WORDCRAFT_LIVE_FORMAT, WordCoauthor, WordLiveError, decode};
+use wordcraft_coauthor::{Entry, LiveBase, LiveNotice, WORDCRAFT_LIVE_FORMAT, WordCheckpoint, WordCoauthor, WordLiveError, decode};
 use wordcraft_doc::{Block, CharProps, Document, Paragraph, Path, Pos, StoryRef, Table, para_block};
 use wordcraft_engine::{Selection, Session};
 
@@ -63,16 +63,38 @@ pub(crate) struct Ed {
     pub(crate) client: Option<ClientId>,
     pub(crate) participant: u32,
     file: Vec<u8>,
+    /// The session data of the checkpoint ile holds; empty for a plain file.
+    session_data: Vec<u8>,
+    /// The frames the editor sent on receiving entries.
+    pub(crate) sent: Vec<String>,
+}
+
+/// The base of an editor opening ile, with session_data when it is a checkpoint.
+fn live_base<'a>(file: &'a [u8], session_data: &'a [u8]) -> LiveBase<'a> {
+    if session_data.is_empty() {
+        LiveBase::File { bytes: file }
+    } else {
+        LiveBase::Checkpoint { bytes: file, session_data, stamp: Stamp { at_ms: T0, seed: 0 }, compact: false }
+    }
 }
 
 impl Ed {
     pub(crate) fn new(file: &[u8], name: &str) -> Ed {
+        Ed::open(file, &[], name)
+    }
+
+    /// An editor that will load checkpoint as its base.
+    pub(crate) fn from_checkpoint(checkpoint: &WordCheckpoint, name: &str) -> Ed {
+        Ed::open(&checkpoint.bytes, &checkpoint.session_data, name)
+    }
+
+    fn open(file: &[u8], session_data: &[u8], name: &str) -> Ed {
         let config = LiveConfig { format: WORDCRAFT_LIVE_FORMAT.to_owned(), crashed_at: None };
-        let mut co = WordCoauthor::start(LiveBase::File { bytes: file }, config).expect("the editor starts");
+        let mut co = WordCoauthor::start(live_base(file, session_data), config).expect("the editor starts");
         let mut s = Session::new(Document::new());
         s.author = name.to_owned();
         co.show(&mut s);
-        Ed { co, s, client: None, participant: 0, file: file.to_vec() }
+        Ed { co, s, client: None, participant: 0, file: file.to_vec(), session_data: session_data.to_vec(), sent: Vec::new() }
     }
 
     pub(crate) fn caret(&mut self, at: Pos) {
@@ -170,7 +192,21 @@ impl DeterministicServer {
         self.next_participant += 1;
         ed.client = Some(client);
         ed.participant = participant;
-        self.accept(ed, json!({"is":"new"}), 0, now, can_edit);
+        self.accept(ed, json!({"is":"new"}), 0, 0, now, can_edit);
+    }
+
+    /// ed, made with [Ed::from_checkpoint] of the state at t, joins and loads it.
+    pub(crate) fn join_at(&mut self, ed: &mut Ed, at: u64, now: u64) {
+        let client = join_client(&ed.co.tick(now));
+        ed.client = Some(client);
+        ed.participant = self.next_participant;
+        self.next_participant += 1;
+        self.accept(ed, json!({"is":"new"}), at, at, now, true);
+    }
+
+    /// The position of the last entry.
+    pub(crate) fn head(&self) -> Seq {
+        Seq(self.seq)
     }
 
     /// `ed` connects again after `disconnected` and gets its place back, then the entries it
@@ -185,10 +221,10 @@ impl DeterministicServer {
             })
             .expect("the editor sends a join")
             .map_or(0, |seen| seen.0);
-        self.accept(ed, json!({"is":"kept"}), seen, now, true);
+        self.accept(ed, json!({"is":"kept"}), 0, seen, now, true);
     }
 
-    fn accept(&mut self, ed: &mut Ed, place: Value, from: u64, now: u64, can_edit: bool) {
+    fn accept(&mut self, ed: &mut Ed, place: Value, base: u64, from: u64, now: u64, can_edit: bool) {
         let joined = json!({
             "type":"live_joined",
             "session":"00000000-0000-0000-0000-00000000005e",
@@ -199,11 +235,12 @@ impl DeterministicServer {
             "people":[]
         });
         ed.co.receive(&joined.to_string(), now).expect("the join is accepted");
-        let catchup = json!({"type":"catchup","base":0,"revision":null,"from":from,"head":self.seq});
+        let revision = (base > 0).then_some("checkpoint");
+        let catchup = json!({"type":"catchup","base":base,"revision":revision,"from":from,"head":self.seq});
         let step = ed.co.receive(&catchup.to_string(), now).expect("the catch-up is accepted");
         if step.events.iter().any(|event| matches!(event, Event::LoadBase { .. })) {
-            let file = ed.file.clone();
-            ed.co.load_base(LiveBase::File { bytes: &file }).expect("the base loads");
+            let (file, session_data) = (ed.file.clone(), ed.session_data.clone());
+            ed.co.load_base(live_base(&file, &session_data)).expect("the base loads");
             ed.co.base_ready(now).expect("the base is accepted");
         }
         for entry in self.log.iter().filter(|entry| entry.seq.0 > from) {
@@ -263,7 +300,8 @@ impl DeterministicServer {
 
     /// Hands an ordered entry to `ed`, which shows it.
     pub(crate) fn deliver(&self, ed: &mut Ed, entry: &Ordered, now: u64) {
-        ed.co.receive(&entry.frame, now).expect("an ordered entry is accepted");
+        let step = ed.co.receive(&entry.frame, now).expect("an ordered entry is accepted");
+        ed.sent.extend(step.send);
         ed.co.show(&mut ed.s);
     }
 
