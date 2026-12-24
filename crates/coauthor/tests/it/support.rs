@@ -157,12 +157,17 @@ impl DeterministicServer {
 
     /// `ed` joins with a new place and loads the base and every entry so far.
     pub(crate) fn join(&mut self, ed: &mut Ed, now: u64) {
+        self.join_as(ed, now, true);
+    }
+
+    /// `ed` joins with a new place, allowed to edit or only to read.
+    pub(crate) fn join_as(&mut self, ed: &mut Ed, now: u64, can_edit: bool) {
         let client = join_client(&ed.co.tick(now));
         let participant = self.next_participant;
         self.next_participant += 1;
         ed.client = Some(client);
         ed.participant = participant;
-        self.accept(ed, json!({"is":"new"}), 0, now);
+        self.accept(ed, json!({"is":"new"}), 0, now, can_edit);
     }
 
     /// `ed` connects again after `disconnected` and gets its place back, then the entries it
@@ -177,16 +182,16 @@ impl DeterministicServer {
             })
             .expect("the editor sends a join")
             .map_or(0, |seen| seen.0);
-        self.accept(ed, json!({"is":"kept"}), seen, now);
+        self.accept(ed, json!({"is":"kept"}), seen, now, true);
     }
 
-    fn accept(&mut self, ed: &mut Ed, place: Value, from: u64, now: u64) {
+    fn accept(&mut self, ed: &mut Ed, place: Value, from: u64, now: u64, can_edit: bool) {
         let joined = json!({
             "type":"live_joined",
             "session":"00000000-0000-0000-0000-00000000005e",
             "participant":ed.participant,
             "place":place,
-            "can_edit":true,
+            "can_edit":can_edit,
             "heartbeat_ms":60_000,
             "people":[]
         });
@@ -239,6 +244,11 @@ impl DeterministicServer {
         let ordered = Ordered { seq: Seq(self.seq), frame };
         self.log.push(ordered.clone());
         ordered
+    }
+
+    /// Hands an ordered entry to `ed` without showing it: the session is now behind.
+    pub(crate) fn receive_only(&self, ed: &mut Ed, entry: &Ordered, now: u64) {
+        ed.co.receive(&entry.frame, now).expect("an ordered entry is accepted");
     }
 
     /// Hands an ordered entry to `ed`, which shows it.

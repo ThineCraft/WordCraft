@@ -1,7 +1,7 @@
 //! The editor collab-live drives: the shared state every editor of a room holds alike, with
 //! `wordcraft/1` entries applied to it in log order.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use collab_core::ids::Seq;
 use collab_live::client::{Crash, Effect, EntryView, LiveEditor, Outcome};
@@ -40,7 +40,7 @@ impl std::fmt::Debug for LostText {
     }
 }
 
-/// What the last application of one own `blocks` entry did, by the SHA-256 of its payload.
+/// What the last application of one own `blocks` entry did.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct OwnResult {
     /// The numbers the entry's new parts, comments and lists were given (D480).
@@ -52,12 +52,21 @@ pub(crate) struct OwnResult {
 pub struct WordLiveEditor {
     state: SharedState,
     crash_note: Option<CrashNote>,
-    own: BTreeMap<[u8; 32], OwnResult>,
+    /// Own `blocks` entries not settled yet, by local number, oldest first, with the SHA-256 of
+    /// their payloads.
+    expected: Vec<(u64, [u8; 32])>,
+    /// The expected entries applied since the editor last went back to a copy. The client
+    /// applies own entries in the order it made them each time it goes back (folded, confirmed,
+    /// then waiting), so the first expected entry with a payload not yet applied is the one
+    /// being applied, even when two have the same payload.
+    applied_since_restore: BTreeSet<u64>,
+    /// What each expected entry's last application did, by local number.
+    own: BTreeMap<u64, OwnResult>,
 }
 
 impl WordLiveEditor {
     pub fn new(state: SharedState) -> WordLiveEditor {
-        WordLiveEditor { state, crash_note: None, own: BTreeMap::new() }
+        WordLiveEditor { state, crash_note: None, expected: Vec::new(), applied_since_restore: BTreeSet::new(), own: BTreeMap::new() }
     }
 
     pub fn state(&self) -> &SharedState {
@@ -68,27 +77,48 @@ impl WordLiveEditor {
         self.crash_note = Some(note);
     }
 
-    /// Moves the host's crash note and the own results over from the editor this one replaces.
+    /// Moves the host's crash note and the own entries over from the editor this one replaces.
     pub(crate) fn take_over(&mut self, previous: &mut WordLiveEditor) {
         self.crash_note = previous.crash_note.take();
+        self.expected = std::mem::take(&mut previous.expected);
         self.own = std::mem::take(&mut previous.own);
     }
 
-    pub(crate) fn own_result(&self, key: &[u8; 32]) -> Option<&OwnResult> {
-        self.own.get(key)
+    /// The own `blocks` entry about to be made has local number `local`.
+    pub(crate) fn expect(&mut self, local: u64, payload: &str) {
+        self.expected.push((local, payload_key(payload)));
     }
 
-    pub(crate) fn forget_own(&mut self, key: &[u8; 32]) -> Option<OwnResult> {
-        self.own.remove(key)
+    pub(crate) fn own_result(&self, local: u64) -> Option<&OwnResult> {
+        self.own.get(&local)
+    }
+
+    /// The own entry `local` settled (or was never made): its result, which is forgotten.
+    pub(crate) fn forget_own(&mut self, local: u64) -> Option<OwnResult> {
+        self.expected.retain(|(l, _)| *l != local);
+        self.applied_since_restore.remove(&local);
+        self.own.remove(&local)
     }
 
     pub(crate) fn forget_all_own(&mut self) {
+        self.expected.clear();
+        self.applied_since_restore.clear();
         self.own.clear();
+    }
+
+    /// The local number of the own entry with `payload` being applied.
+    fn applying_local(&mut self, payload: &str) -> Option<u64> {
+        let key = payload_key(payload);
+        let mut same = self.expected.iter().filter(|(_, k)| *k == key).map(|(l, _)| *l);
+        let first = same.clone().next()?;
+        let local = same.find(|l| !self.applied_since_restore.contains(l)).unwrap_or(first);
+        self.applied_since_restore.insert(local);
+        Some(local)
     }
 }
 
-/// The key own results are kept under.
-pub(crate) fn payload_key(payload: &str) -> [u8; 32] {
+/// The SHA-256 of a payload, to tell own entries apart from others with the same local order.
+fn payload_key(payload: &str) -> [u8; 32] {
     Sha256::digest(payload.as_bytes()).into()
 }
 
@@ -101,6 +131,7 @@ impl LiveEditor for WordLiveEditor {
 
     fn restore(&mut self, snapshot: &SharedState) {
         self.state = snapshot.clone();
+        self.applied_since_restore.clear();
     }
 
     fn apply(&mut self, view: &EntryView<'_>) -> Result<Outcome, Crash> {
@@ -111,9 +142,11 @@ impl LiveEditor for WordLiveEditor {
             _ => None,
         };
         let applied = apply(&mut self.state, &entry, applying);
-        if let (Some(numbers), Entry::Blocks(_)) = (numbers, &entry) {
+        if let (Some(numbers), Entry::Blocks(_)) = (numbers, &entry)
+            && let Some(local) = self.applying_local(view.payload)
+        {
             let lost = applied.effect.as_ref().err().and_then(|no| lost_text(&self.state, &entry, no));
-            self.own.insert(payload_key(view.payload), OwnResult { numbers, lost });
+            self.own.insert(local, OwnResult { numbers, lost });
         }
         let effect = match applied.effect {
             Ok(()) => Effect::Applied,

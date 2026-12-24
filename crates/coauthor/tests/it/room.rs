@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use collab_live::client::LocalError;
 use protocol::live::{LiveClientMsg, MAX_PAYLOAD_BYTES};
 use serde_json::json;
 use wordcraft_coauthor::{BlockId, Container, Entry, IDLE_RELEASE_MS, LiveNotice, Op, STALE_MS, TYPING_SEND_MS, WordLiveError};
@@ -10,7 +11,7 @@ use wordcraft_doc::{Block, Document, InlineObject};
 use wordcraft_engine::{Selection, Session};
 
 use crate::support::{
-    DeterministicServer, Ed, T0, TABLE, agree, base, body, cell, entries, order_batches, orders, para, room, room_on, settle, text_of,
+    DeterministicServer, Ed, T0, TABLE, agree, base, body, cell, entries, file, order_batches, orders, para, room, room_on, settle, text_of,
 };
 
 fn body_id(ed: &Ed, index: u32) -> BlockId {
@@ -462,4 +463,86 @@ fn typing_after_an_own_footnote_names_it_once_renumbered() {
     let (ana_notes, ben_notes) = (notes_in(&shared.body[1]), notes_in(&shared.body[3]));
     assert_eq!(note_text(shared, ana_notes[0]).trim(), "Ana's note");
     assert_eq!(note_text(shared, ben_notes[0]).trim(), "Ben's note");
+}
+
+#[test]
+fn oversized_paste_after_typing_keeps_the_typing() {
+    let (mut server, mut eds) = room(&["Ana", "Ben"]);
+    let a = eds[0].type_at(body(1, 0), "a", 100);
+    server.share(&mut eds, 0, &a, T0, 110);
+    assert!(entries(&eds[0].type_on("b", 150)).is_empty(), "the second keystroke waits in the draft");
+    let typed = eds[0].text(1);
+    let big = "x".repeat(MAX_PAYLOAD_BYTES + 1_000);
+    let refused = eds[0].submit("text.insert", json!({"text": big}), 200);
+    assert!(matches!(refused, Err(WordLiveError::Refused(LiveNotice::TooLarge))));
+    assert_eq!(eds[0].text(1), typed, "the paste was taken back, the typing kept");
+    settle(&mut server, &mut eds, T0 + 1_000, 1_000);
+    agree(&eds);
+    assert_eq!(eds[1].text(1), typed, "the typing before the paste reached the room");
+}
+
+#[test]
+fn leaving_offline_tells_what_was_not_sent() {
+    let (mut server, mut eds) = room(&["Ana", "Ben"]);
+    let a = eds[0].type_at(body(1, 0), "Ana ", 100);
+    server.share(&mut eds, 0, &a, T0, 110);
+    assert!(entries(&eds[0].type_on("more ", 200)).is_empty());
+    let unsent = eds[0].text(1);
+    eds[0].co.disconnected(300);
+    let _ = eds[0].co.leave(400);
+    assert_eq!(eds[0].notices(), vec![LiveNotice::NotKept { text: unsent }]);
+}
+
+#[test]
+fn macros_and_repeat_that_undo_are_refused() {
+    let (_server, mut eds) = room(&["Ana", "Ben"]);
+    let a = eds[0].type_at(body(1, 0), "Ana ", 100);
+    assert_eq!(blocks_entries(&a), 1);
+    eds[0].s.macros.insert("back".to_owned(), vec![("edit.undo".to_owned(), json!({}))]);
+    let doc = eds[0].s.doc.clone();
+    let ran = eds[0].submit("tools.macros", json!({"run": "back"}), 200);
+    assert!(matches!(ran, Err(WordLiveError::Refused(LiveNotice::Unshared { ref command })) if command == "tools.macros"));
+    assert_eq!(eds[0].s.doc, doc, "the macro did not run");
+
+    eds[0].s.last_command = Some(("edit.undo".to_owned(), json!({})));
+    let repeated = eds[0].submit("edit.repeat", json!({}), 300);
+    assert!(matches!(repeated, Err(WordLiveError::Refused(LiveNotice::Unshared { ref command })) if command == "edit.repeat"));
+    assert_eq!(eds[0].s.doc, doc, "Repeat did not undo");
+    assert!(blocks_entries(&eds[0].tick(400)) == 0, "nothing was shared");
+}
+
+#[test]
+fn read_only_person_cannot_change_the_document() {
+    let bytes = file(&base());
+    let mut server = DeterministicServer::new();
+    let mut ed = Ed::new(&bytes, "Cy");
+    server.join_as(&mut ed, 10, false);
+    ed.caret(body(1, 0));
+    let doc = ed.s.doc.clone();
+    let refused = ed.submit("text.insert", json!({"text": "x"}), 100);
+    assert!(matches!(refused, Err(WordLiveError::Local(LocalError::ReadOnly))));
+    assert_eq!(ed.s.doc, doc);
+    assert!(entries(&ed.tick(200)).is_empty());
+}
+
+#[test]
+fn direct_edit_overtaken_by_the_room_is_reported() {
+    let (mut server, mut eds) = room(&["Ana", "Ben"]);
+    let b = eds[1].type_at(body(3, 0), "Ben ", 100);
+    // Ana changes her document outside a command, and Ben's entry arrives before she shares it.
+    eds[0].s.doc.body[1] = para("changed outside");
+    let proposed = server.proposals(&eds[1], &b);
+    for p in &proposed {
+        let entry = server.order(p, T0);
+        server.receive_only(&mut eds[0], &entry, 200);
+        server.deliver(&mut eds[1], &entry, 200);
+    }
+    let ed = &mut eds[0];
+    let step = ed.co.sync_outside(&mut ed.s, 300).expect("syncing works");
+    assert!(entries(&step.send).is_empty(), "the edit made on an older document is not sent");
+    assert_eq!(eds[0].notices(), vec![LiveNotice::NotKept { text: "changed outside".to_owned() }]);
+    assert_eq!(eds[0].text(1), "beta paragraph");
+    assert_eq!(eds[0].text(3), "Ben delta paragraph");
+    settle(&mut server, &mut eds, T0 + 1_000, 1_000);
+    agree(&eds);
 }

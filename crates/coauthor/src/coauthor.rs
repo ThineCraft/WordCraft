@@ -17,7 +17,7 @@ use wordcraft_doc::{Block, Document, Pos};
 use wordcraft_engine::{Selection, Session};
 
 use crate::draft::{Draft, block_size};
-use crate::editor::{CrashNote, LostText, WordLiveEditor, payload_key};
+use crate::editor::{CrashNote, LostText, WordLiveEditor};
 use crate::entry::{Entry, NumberingOp, map_revisions};
 use crate::{
     BlockId, BlockOp, Change, CoauthorError, DocIds, HistoryError, Holds, LiveNotice, Participant, STALE_MS, SessionData, SharedState, WordLiveError,
@@ -99,9 +99,9 @@ fn read(bytes: &[u8]) -> Result<Document, CoauthorError> {
 
 /// An own entry the server has not put in order yet.
 struct OwnSent {
-    /// The SHA-256 of its payload, which [`WordLiveEditor`] keeps its results under; `None` for
-    /// a hold, release or keep, which has nothing to report.
-    key: Option<[u8; 32]>,
+    /// Its local number, which [`WordLiveEditor`] keeps its result under; `None` for a hold,
+    /// release or keep, which has nothing to report.
+    key: Option<u64>,
     /// For an entry that made parts, comments or lists: the numbers they had when the draft was
     /// last brought in line with them.
     numbers: Option<Renumber>,
@@ -144,8 +144,13 @@ pub struct WordCoauthor {
     lost: BTreeMap<BlockId, Lost>,
     /// Whether the person was told changes wait.
     paused_told: bool,
+    /// Whether a session was ever given [`Self::shown`]: before that, its document is not one
+    /// this editor showed, so there is no direct edit to report.
+    shown_once: bool,
     /// The person's display name, carried by every content entry (D483).
     author: String,
+    /// The local number the client gives the next entry.
+    next_local: u64,
 }
 
 impl WordCoauthor {
@@ -172,6 +177,8 @@ impl WordCoauthor {
             highest_applied: 0,
             lost: BTreeMap::new(),
             paused_told: false,
+            shown_once: false,
+            next_local: 1,
             author: String::new(),
         })
     }
@@ -247,7 +254,7 @@ impl WordCoauthor {
         }
         let mut step = Step::default();
         if mutates || session.rev() != rev {
-            step = self.share(session, before_doc, before_sel, Some(id), now_ms)?;
+            self.share_or_keep(session, before_doc, before_sel, Some(id), now_ms, &mut step)?;
         } else {
             self.note_caret(session);
         }
@@ -267,7 +274,8 @@ impl WordCoauthor {
         }
         let before_doc = self.shown.clone();
         let before_sel = session.sel.clone();
-        let mut step = self.share(session, before_doc, before_sel, None, now_ms)?;
+        let mut step = Step::default();
+        self.share_or_keep(session, before_doc, before_sel, None, now_ms, &mut step)?;
         self.housekeeping(now_ms, &mut step);
         Ok(step)
     }
@@ -276,6 +284,7 @@ impl WordCoauthor {
     /// selection's other end stay in their blocks by identity; the session's own undo history is
     /// emptied, as it would take back other people's work (F8).
     pub fn show(&mut self, session: &mut Session) {
+        self.report_dropped_edit(session);
         let anchor = self.shown_ids.pos_to_block(&self.shown, &session.sel.anchor);
         let focus = self.shown_ids.pos_to_block(&self.shown, &session.sel.focus);
         self.reconcile_draft();
@@ -303,6 +312,13 @@ impl WordCoauthor {
     pub fn leave(&mut self, now_ms: u64) -> Vec<String> {
         let mut step = Step { send: std::mem::take(&mut self.outbox), events: Vec::new() };
         self.flush(now_ms, &mut step);
+        // What could not be sent (offline, read only, or waiting on an own entry's numbers) is
+        // gone once the person has left: they are told, with the text.
+        for id in self.draft.ids().collect::<Vec<_>>() {
+            if let Some(block) = self.draft.remove(id) {
+                self.notices.push(LiveNotice::NotKept { text: block.as_para().map(|p| p.plain_text()).unwrap_or_default() });
+            }
+        }
         let held = self.my_holds();
         if !held.is_empty() {
             self.send_entry(&Entry::Release { blocks: held }, now_ms, &mut step);
@@ -404,6 +420,24 @@ impl WordCoauthor {
         self.note_caret(session);
     }
 
+    /// [`Self::share`], keeping any frame it made before failing (the draft it sent first) for
+    /// the next [`Self::tick`]: the client counts such a frame as sent once it is in a step.
+    fn share_or_keep(
+        &mut self,
+        session: &mut Session,
+        before_doc: Document,
+        before_sel: Selection,
+        command: Option<&str>,
+        now_ms: u64,
+        step: &mut Step,
+    ) -> Result<(), WordLiveError> {
+        let shared = self.share(session, before_doc, before_sel, command, now_ms, step);
+        if shared.is_err() {
+            self.outbox.append(&mut step.send);
+        }
+        shared
+    }
+
     /// Shares the difference between what the session was shown and what it holds now.
     fn share(
         &mut self,
@@ -412,9 +446,9 @@ impl WordCoauthor {
         before_sel: Selection,
         command: Option<&str>,
         now_ms: u64,
-    ) -> Result<Step, WordLiveError> {
+        step: &mut Step,
+    ) -> Result<(), WordLiveError> {
         let started = web_time::Instant::now();
-        let mut step = Step::default();
         self.author.clone_from(&session.author);
         if unshareable(&self.shown, &session.doc) {
             self.put_back(session, before_doc, before_sel);
@@ -426,7 +460,7 @@ impl WordCoauthor {
             self.shown = session.doc.clone();
             session.reset_history();
             self.note_caret(session);
-            return Ok(step);
+            return Ok(());
         }
         if let Some(notice) = self.held_notice(&change) {
             self.put_back(session, before_doc, before_sel);
@@ -441,7 +475,7 @@ impl WordCoauthor {
             session.reset_history();
             self.note_caret(session);
             log::debug!(target: "wordcraft_coauthor", "keystroke kept in the draft in {:?}", started.elapsed());
-            return Ok(step);
+            return Ok(());
         }
         let Some(me) = self.me() else {
             self.put_back(session, before_doc, before_sel);
@@ -451,7 +485,7 @@ impl WordCoauthor {
             self.put_back(session, before_doc, before_sel);
             return Err(LocalError::NotLive.into());
         }
-        self.flush(now_ms, &mut step);
+        self.flush(now_ms, step);
         let shared_comments_before: Vec<u32> = self.editor.state().doc.comments.keys().copied().collect();
         let built = {
             let (client, state) = (&mut self.client, self.editor.state());
@@ -503,7 +537,7 @@ impl WordCoauthor {
         let ids = self.editor.state().ids.clone();
         self.set_shown(session, doc, ids, sel);
         log::debug!(target: "wordcraft_coauthor", "change found and applied in {:?}", started.elapsed());
-        Ok(step)
+        Ok(())
     }
 
     /// The notice that refuses `change` when it touches what someone else holds.
@@ -569,8 +603,20 @@ impl WordCoauthor {
             let (client, state) = (&mut self.client, self.editor.state());
             build_entry(state, &doc, &change, &self.author, me, &mut |count| client.new_ids(count))
         };
-        let Ok(entry) = built else { return };
-        let Ok(payload) = encode(&entry) else { return };
+        let entry = match built {
+            Ok(entry) => entry,
+            Err(error) => {
+                log::warn!(target: "wordcraft_coauthor", "the draft could not be made into an entry: {error}");
+                return;
+            }
+        };
+        let payload = match encode(&entry) {
+            Ok(payload) => payload,
+            Err(error) => {
+                log::warn!(target: "wordcraft_coauthor", "the draft's entry could not be encoded: {error}");
+                return;
+            }
+        };
         if let Ok(sent) = self.local(&entry, payload, false, now_ms) {
             step.send.extend(sent.send);
             let last = self.draft.last_edit_ms();
@@ -583,9 +629,21 @@ impl WordCoauthor {
 
     /// Hands an entry to the client, shown at once, and remembers it until it settles.
     fn local(&mut self, entry: &Entry, payload: String, makes_numbers: bool, now_ms: u64) -> Result<Step, LocalError> {
-        let key = matches!(entry, Entry::Blocks(_)).then(|| payload_key(&payload));
-        let step = self.client.local(&mut self.editor, payload, Mode::ShowAtOnce, now_ms)?;
-        let numbers = if makes_numbers { key.and_then(|k| self.editor.own_result(&k)).map(|r| r.numbers.clone()) } else { None };
+        // The client numbers its entries from 1, one per entry it accepts.
+        let local = self.next_local;
+        let key = matches!(entry, Entry::Blocks(_)).then_some(local);
+        if key.is_some() {
+            self.editor.expect(local, &payload);
+        }
+        let step = match self.client.local(&mut self.editor, payload, Mode::ShowAtOnce, now_ms) {
+            Ok(step) => step,
+            Err(error) => {
+                self.editor.forget_own(local);
+                return Err(error);
+            }
+        };
+        self.next_local = local.saturating_add(1);
+        let numbers = if makes_numbers { key.and_then(|k| self.editor.own_result(k)).map(|r| r.numbers.clone()) } else { None };
         self.own.push_back(OwnSent { key, numbers, told: false });
         let alive = match entry {
             Entry::Hold { .. } | Entry::Keep => true,
@@ -643,6 +701,27 @@ impl WordCoauthor {
         self.last_edit.retain(|id, _| held.contains(id));
     }
 
+    /// A change made to the session outside [`Self::submit`] and not shared before the room
+    /// moved on cannot be placed any more: the person is told, with its text (M2).
+    fn report_dropped_edit(&mut self, session: &Session) {
+        if !self.shown_once || session.doc == self.shown {
+            return;
+        }
+        let (change, _) = find_changes(&self.shown, &session.doc, &self.shown_ids);
+        if change.is_empty() {
+            return;
+        }
+        let mut lines = Vec::new();
+        for op in change.containers.iter().flat_map(|c| &c.ops) {
+            match op {
+                BlockOp::Replace { block, .. } => lines.extend(block.as_para().map(|p| p.plain_text())),
+                BlockOp::Insert { blocks, .. } => lines.extend(blocks.iter().filter_map(|b| b.as_para().map(|p| p.plain_text()))),
+                BlockOp::Remove { .. } => {}
+            }
+        }
+        self.notices.push(LiveNotice::NotKept { text: lines.join("\n") });
+    }
+
     /// Remembers the paragraph the caret is in; the session shows [`Self::shown`].
     fn note_caret(&mut self, session: &Session) {
         self.caret = self.shown_ids.pos_to_block(&self.shown, &session.sel.focus).map(|(id, _)| id);
@@ -656,6 +735,7 @@ impl WordCoauthor {
         session.touch();
         self.shown = doc;
         self.shown_ids = ids;
+        self.shown_once = true;
         self.behind = false;
         self.note_caret(session);
     }
@@ -724,7 +804,7 @@ impl WordCoauthor {
     fn settle(&mut self, failed: bool) {
         let Some(sent) = self.own.pop_front() else { return };
         let Some(key) = sent.key else { return };
-        let result = self.editor.forget_own(&key);
+        let result = self.editor.forget_own(key);
         if failed
             && !sent.told
             && let Some(LostText { block, winner, text, took_hold }) = result.and_then(|r| r.lost)
@@ -739,7 +819,7 @@ impl WordCoauthor {
     fn renumber_draft(&mut self) {
         for sent in &mut self.own {
             let (Some(key), Some(was)) = (sent.key, sent.numbers.as_mut()) else { continue };
-            let Some(now) = self.editor.own_result(&key).map(|r| r.numbers.clone()) else { continue };
+            let Some(now) = self.editor.own_result(key).map(|r| r.numbers.clone()) else { continue };
             if now != *was {
                 self.draft.renumber(&delta(was, &now));
                 *was = now;
@@ -764,7 +844,7 @@ impl WordCoauthor {
             // race or a stale hold is final without the stamp, so it is told now, once.
             let mut lost = Lost { winner: self.editor.state().holds.holder(id), text, race: false };
             for sent in self.own.iter_mut().filter(|sent| !sent.told) {
-                let Some(failed) = sent.key.and_then(|key| self.editor.own_result(&key)).and_then(|r| r.lost.as_ref()) else { continue };
+                let Some(failed) = sent.key.and_then(|key| self.editor.own_result(key)).and_then(|r| r.lost.as_ref()) else { continue };
                 if failed.block == id {
                     lost.race = failed.took_hold;
                     lost.winner = failed.winner.or(lost.winner);
