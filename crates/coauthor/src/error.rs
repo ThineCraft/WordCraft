@@ -27,9 +27,10 @@ pub enum HistoryError {
     NothingToUndo,
     #[error("there is nothing of yours to redo")]
     NothingToRedo,
-    /// Nothing of the action could be taken back: others changed or hold all of it.
+    /// Nothing of the action could be taken back: others changed or hold all of it, this many
+    /// blocks and this many document-level parts.
     #[error("others have changed or hold everything that action did")]
-    Left { blocks: usize },
+    Left { blocks: usize, parts: usize },
     /// Typing still waits to be sent, behind a change whose numbers are not settled yet.
     #[error("your last change is still being placed")]
     Waiting,

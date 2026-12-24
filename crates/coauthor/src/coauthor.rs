@@ -111,6 +111,8 @@ struct OwnSent {
     numbers: Option<Renumber>,
     /// Its lost text was already told, when the draft built on it was dropped.
     told: bool,
+    /// An undo or redo: one that has no effect is told as refused, not as lost text.
+    undo: bool,
 }
 
 /// A notice about text the person lost in one block, waiting for the draft to be checked.
@@ -610,7 +612,12 @@ impl WordCoauthor {
         };
         let makes_numbers = makes_numbers(&entry, &comments_before);
         match self.local(&entry, payload, makes_numbers, now_ms) {
-            Ok(sent) => step.send.extend(sent.send),
+            Ok(sent) => {
+                step.send.extend(sent.send);
+                if let Some(own) = self.own.back_mut() {
+                    own.undo = true;
+                }
+            }
             Err(LocalError::TooLarge) => {
                 self.history = saved;
                 return Err(self.refuse(LiveNotice::TooLarge));
@@ -621,8 +628,8 @@ impl WordCoauthor {
             }
         }
         self.history.finish(&entry, &before, self.editor.state());
-        if report.left > 0 {
-            self.notices.push(LiveNotice::UndoLeft { blocks: report.left });
+        if report.left > 0 || report.parts > 0 {
+            self.notices.push(LiveNotice::UndoLeft { blocks: report.left, parts: report.parts });
         }
         if let Entry::Blocks(blocks) = &entry {
             for id in &blocks.holds {
@@ -635,7 +642,7 @@ impl WordCoauthor {
     /// The notice for an undo or redo that did not go.
     fn refuse_history(&mut self, error: HistoryError) -> WordLiveError {
         self.notices.push(match error {
-            HistoryError::Left { blocks } => LiveNotice::UndoLeft { blocks },
+            HistoryError::Left { blocks, parts } => LiveNotice::UndoLeft { blocks, parts },
             _ => LiveNotice::UndoRefused { reason: error.to_string() },
         });
         error.into()
@@ -899,7 +906,7 @@ impl WordCoauthor {
         };
         self.next_local = local.saturating_add(1);
         let numbers = if makes_numbers { key.and_then(|k| self.editor.own_result(k)).map(|r| r.numbers.clone()) } else { None };
-        self.own.push_back(OwnSent { key, numbers, told: false });
+        self.own.push_back(OwnSent { key, numbers, told: false, undo: false });
         let alive = match entry {
             Entry::Hold { .. } | Entry::Keep => true,
             Entry::Blocks(blocks) => !blocks.holds.is_empty(),
@@ -1075,6 +1082,10 @@ impl WordCoauthor {
         let Some(sent) = self.own.pop_front() else { return };
         let Some(key) = sent.key else { return };
         let result = self.editor.forget_own(key);
+        if failed && sent.undo {
+            self.notices.push(LiveNotice::UndoRefused { reason: UNDO_OVERTAKEN.to_owned() });
+            return;
+        }
         if failed
             && !sent.told
             && let Some(LostText { block, winner, text, took_hold }) = result.and_then(|r| r.lost)
@@ -1151,6 +1162,9 @@ struct CheckpointFailures {
     told: BTreeSet<CheckpointFailure>,
     waiting: Vec<LiveNotice>,
 }
+
+/// Why an undo or redo sent had no effect: what it would put back changed before it arrived.
+const UNDO_OVERTAKEN: &str = "someone else changed it first";
 
 /// What the person's history calls a change: the label the command gave its own undo step.
 fn action_label(session: &Session, command: Option<&str>) -> String {

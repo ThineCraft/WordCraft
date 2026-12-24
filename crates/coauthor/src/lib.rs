@@ -14,6 +14,7 @@ mod error;
 mod fingerprint;
 mod holds;
 mod ids;
+mod named;
 mod notice;
 mod renumber;
 mod restore;

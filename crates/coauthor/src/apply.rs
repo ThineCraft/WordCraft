@@ -66,6 +66,9 @@ pub enum NoEffect {
     NotHolder,
     /// The entry does not fit the document.
     Invalid(String),
+    /// The entry removes something still named, or names something removed first: it would
+    /// leave a name with nothing behind it (see `named`).
+    Unnamed(String),
 }
 
 impl std::fmt::Display for NoEffect {
@@ -76,6 +79,7 @@ impl std::fmt::Display for NoEffect {
             NoEffect::MissingAnchor { block } => write!(f, "block {block:?} is gone"),
             NoEffect::NotHolder => f.write_str("the sender holds none of the blocks"),
             NoEffect::Invalid(why) => write!(f, "invalid entry: {why}"),
+            NoEffect::Unnamed(why) => write!(f, "{why}"),
         }
     }
 }
@@ -209,6 +213,9 @@ fn apply_blocks(state: &mut SharedState, entry: &BlocksEntry, applying: Applying
     let mut work = Work { doc: state.doc.clone(), ids: (*state.ids).clone(), gone: Vec::new(), rev_map: Vec::new() };
     if let Err(why) = work.run(entry) {
         return Applied { effect: Err(NoEffect::Invalid(why)), read_stamp };
+    }
+    if let Some(why) = crate::named::left_unnamed(&state.doc, &work.doc, entry) {
+        return Applied { effect: Err(NoEffect::Unnamed(why)), read_stamp };
     }
     let mut missing = state.missing_media.clone();
     for media in &entry.media {

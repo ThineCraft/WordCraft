@@ -26,8 +26,9 @@ pub enum LiveNotice {
     TableHeld,
     /// The command cannot be shared in a live room and was not run, or was taken back.
     Unshared { command: String },
-    /// Undo or Redo left this many blocks alone, as others changed them since.
-    UndoLeft { blocks: usize },
+    /// Undo or Redo left this many blocks, and this many document-level parts (a style, the
+    /// page setup, a list, a comment), alone, as others changed or hold them since.
+    UndoLeft { blocks: usize, parts: usize },
     /// Undo or Redo was refused.
     UndoRefused { reason: String },
     /// The server refused the person's change.
@@ -77,7 +78,7 @@ impl fmt::Debug for LiveNotice {
             Self::TooLarge => f.write_str("TooLarge"),
             Self::TableHeld => f.write_str("TableHeld"),
             Self::Unshared { command } => f.debug_struct("Unshared").field("command", command).finish(),
-            Self::UndoLeft { blocks } => f.debug_struct("UndoLeft").field("blocks", blocks).finish(),
+            Self::UndoLeft { blocks, parts } => f.debug_struct("UndoLeft").field("blocks", blocks).field("parts", parts).finish(),
             Self::UndoRefused { reason } => f.debug_struct("UndoRefused").field("reason_len", &reason.len()).finish(),
             Self::ChangeRefused { reason } => f.debug_struct("ChangeRefused").field("reason", reason).finish(),
             Self::Paused { entries, bytes } => f.debug_struct("Paused").field("entries", entries).field("bytes", bytes).finish(),

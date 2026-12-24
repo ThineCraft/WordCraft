@@ -167,7 +167,12 @@ fn lost_text(state: &SharedState, entry: &Entry, no: &NoEffect) -> Option<LostTe
     let Entry::Blocks(blocks) = entry else { return None };
     let block = match no {
         NoEffect::HeldByOther { block, .. } | NoEffect::VersionChanged { block } | NoEffect::MissingAnchor { block } => *block,
-        NoEffect::NotHolder | NoEffect::Invalid(_) => blocks.holds.first().copied().or_else(|| first_named(&blocks.containers))?,
+        NoEffect::NotHolder | NoEffect::Invalid(_) | NoEffect::Unnamed(_) => blocks
+            .holds
+            .first()
+            .copied()
+            .or_else(|| first_named(&blocks.containers))
+            .or_else(|| blocks.parts_created.iter().flat_map(|p| &p.blocks).map(|(id, _)| *id).next())?,
     };
     let winner = match no {
         NoEffect::HeldByOther { holder, .. } => Some(*holder),
@@ -180,6 +185,10 @@ fn lost_text(state: &SharedState, entry: &Entry, no: &NoEffect) -> Option<LostTe
             Op::Insert { blocks, .. } => lines.extend(blocks.iter().filter_map(|(_, b)| b.block.as_para().map(|p| p.plain_text()))),
             Op::Remove { .. } => {}
         }
+    }
+    // A reply or a note carries its text in the part it makes.
+    for part in &blocks.parts_created {
+        lines.extend(part.blocks.iter().filter_map(|(_, b)| b.block.as_para().map(|p| p.plain_text())));
     }
     Some(LostText { block, winner, text: lines.join("\n"), took_hold: blocks.holds.contains(&block) })
 }

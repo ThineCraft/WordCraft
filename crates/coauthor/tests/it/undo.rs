@@ -5,9 +5,9 @@
 use serde_json::{Value, json};
 use wordcraft_coauthor::{BlockId, Container, Entry, HistoryError, LiveBase, LiveNotice, Op, PERSONAL_HISTORY_ACTIONS, WordLiveError};
 use wordcraft_doc::edit::block_refs;
-use wordcraft_doc::{Document, Pos};
+use wordcraft_doc::{Document, Path, Pos, StoryRef};
 
-use crate::support::{DeterministicServer, Ed, T0, agree, base, body, entries, file, room, settle, text_of};
+use crate::support::{DeterministicServer, Ed, T0, TABLE, agree, base, body, cell, entries, file, room, settle, text_of};
 
 fn body_id(ed: &Ed, index: u32) -> BlockId {
     ed.co.ids().id_at(&Container::Body, index).expect("the block exists")
@@ -79,7 +79,7 @@ fn undo_leaves_blocks_others_changed_and_says_how_many() {
     settle(&mut server, &mut eds, T0 + 1_000, 1_000);
 
     let undone = undo(&mut eds[0], 2_000).expect("the paragraph Ben left alone is undone");
-    assert_eq!(eds[0].notices(), vec![LiveNotice::UndoLeft { blocks: 1 }], "Ana is told one paragraph was left");
+    assert_eq!(eds[0].notices(), vec![LiveNotice::UndoLeft { blocks: 1, parts: 0 }], "Ana is told one paragraph was left");
     server.share(&mut eds, 0, &undone, T0 + 2_000, 2_010);
     settle(&mut server, &mut eds, T0 + 3_000, 3_000);
     agree(&eds);
@@ -106,7 +106,7 @@ fn undo_is_refused_on_blocks_held_by_others() {
     assert_eq!(eds[0].co.holder_of(made), Some(ben));
 
     let undone = undo(&mut eds[0], 400).expect("what Ana alone still has is undone");
-    assert_eq!(eds[0].notices(), vec![LiveNotice::UndoLeft { blocks: 1 }], "the paragraph Ben holds is counted");
+    assert_eq!(eds[0].notices(), vec![LiveNotice::UndoLeft { blocks: 1, parts: 0 }], "the paragraph Ben holds is counted");
     let removes_his = entries(&undone).iter().any(|e| match e {
         Entry::Blocks(b) => b.containers.iter().flat_map(|c| &c.ops).any(|op| matches!(op, Op::Remove { id, .. } if *id == made)),
         _ => false,
@@ -342,4 +342,238 @@ fn undo_footnote_comment_and_list_leave_no_orphans() {
     undo_leaves_no_orphans("references.footnote", json!({"text": "a note"}), (body(1, 4), body(1, 4)));
     undo_leaves_no_orphans("review.newComment", json!({"text": "why?"}), (body(1, 0), body(1, 4)));
     undo_leaves_no_orphans("para.bullets", json!({}), (body(1, 0), body(1, 0)));
+}
+
+/// What the document names that is not there: a comment, a reply's parent, a comment's or a
+/// note's part, a list. Empty when nothing is left over.
+fn orphans(doc: &Document) -> Vec<String> {
+    let mut out = Vec::new();
+    let blocks = doc.body.iter().chain(doc.parts.values().flat_map(|p| &p.blocks));
+    for block in blocks {
+        let refs = block_refs(block);
+        out.extend(refs.comments.iter().filter(|c| !doc.comments.contains_key(c)).map(|c| format!("comment {c}")));
+        out.extend(refs.notes.iter().chain(&refs.parts).filter(|p| !doc.parts.contains_key(p)).map(|p| format!("part {p}")));
+        out.extend(refs.nums.iter().filter(|n| **n != 0 && !doc.numbering.nums.iter().any(|x| x.id == **n)).map(|n| format!("list {n}")));
+    }
+    for (id, comment) in &doc.comments {
+        if comment.parent.is_some_and(|p| !doc.comments.contains_key(&p)) {
+            out.push(format!("the parent of comment {id}"));
+        }
+        if !doc.parts.contains_key(&comment.part) {
+            out.push(format!("the part of comment {id}"));
+        }
+    }
+    out
+}
+
+/// The texts of the first paragraph of each cell of the table at `index`.
+fn cell_texts(ed: &Ed, index: usize) -> Vec<String> {
+    let table = ed.co.shared().body[index].as_table().expect("a table");
+    table.rows.iter().flat_map(|r| &r.cells).map(|c| c.blocks[0].as_para().map(|p| p.plain_text()).unwrap_or_default()).collect()
+}
+
+fn table_cell(table: usize, row: u32, cell: u32, off: usize) -> Pos {
+    Pos::new(StoryRef::Body, Path(vec![table as u32, row, cell, 0]), off)
+}
+
+#[test]
+fn undo_brings_back_a_table_and_then_the_typing_in_its_cells() {
+    let (mut server, mut eds) = room(&["Ana", "Ben"]);
+    let start = cell_texts(&eds[0], TABLE);
+    let a = eds[0].type_at(cell(0, 0, 0), "Ana ", 100);
+    server.share(&mut eds, 0, &a, T0, 110);
+    eds[0].caret(cell(1, 1, 0));
+    let gone = eds[0].submit("table.deleteTable", json!({}), 200).expect("the table goes");
+    server.share(&mut eds, 0, &gone, T0 + 100, 210);
+    assert!(eds[1].co.shared().body.iter().all(|b| b.as_table().is_none()), "the table is gone");
+
+    let first = undo(&mut eds[0], 300).expect("the table comes back");
+    server.share(&mut eds, 0, &first, T0 + 300, 310);
+    settle(&mut server, &mut eds, T0 + 1_000, 1_000);
+    agree(&eds);
+    assert_eq!(cell_texts(&eds[1], TABLE)[0], "Ana cell 00", "with Ana's typing");
+
+    // The cells came back with new identities (F3); the typing names them by those.
+    let second = undo(&mut eds[0], 2_000).expect("the typing in the cell is undone");
+    server.share(&mut eds, 0, &second, T0 + 2_000, 2_010);
+    settle(&mut server, &mut eds, T0 + 3_000, 3_000);
+    agree(&eds);
+    assert_eq!(cell_texts(&eds[1], TABLE), start, "everything Ana did is undone");
+    assert!(eds[0].notices().is_empty(), "nothing was left alone, and nobody else is blamed");
+}
+
+#[test]
+fn redo_brings_back_a_new_table_and_then_the_typing_in_it() {
+    let (mut server, mut eds) = room(&["Ana", "Ben"]);
+    eds[0].caret(body(2, 0));
+    let made = eds[0].submit("insert.table", json!({"rows": 2, "cols": 2}), 100).expect("the table is shared");
+    server.share(&mut eds, 0, &made, T0, 110);
+    let at = eds[0].co.shared().body.iter().position(|b| b.as_table().is_some()).expect("the new table comes first");
+    assert_ne!(at, TABLE, "it is the new table");
+    let a = eds[0].type_at(table_cell(at, 1, 0, 0), "Ana", 200);
+    server.share(&mut eds, 0, &a, T0 + 100, 210);
+    settle(&mut server, &mut eds, T0 + 1_000, 1_000);
+    let done = eds[0].co.shared().clone();
+
+    for k in 0..2u64 {
+        let now = 2_000 + k * 1_000;
+        let undone = undo(&mut eds[0], now).expect("undo");
+        server.share(&mut eds, 0, &undone, T0 + now as i64, now + 10);
+    }
+    settle(&mut server, &mut eds, T0 + 5_000, 5_000);
+    agree(&eds);
+    assert_eq!(body_texts(&eds[1]), body_texts_of(&base()), "the table and the typing are undone");
+
+    for k in 0..2u64 {
+        let now = 6_000 + k * 1_000;
+        let redone = redo(&mut eds[0], now).expect("redo");
+        server.share(&mut eds, 0, &redone, T0 + now as i64, now + 10);
+    }
+    settle(&mut server, &mut eds, T0 + 9_000, 9_000);
+    agree(&eds);
+    assert_eq!(cell_texts(&eds[1], at), cell_texts_of(&done, at), "the typing in the table brought back is back too");
+    assert!(eds[0].notices().is_empty(), "nothing was left alone");
+}
+
+fn cell_texts_of(doc: &Document, index: usize) -> Vec<String> {
+    let table = doc.body[index].as_table().expect("a table");
+    table.rows.iter().flat_map(|r| &r.cells).map(|c| c.blocks[0].as_para().map(|p| p.plain_text()).unwrap_or_default()).collect()
+}
+
+/// Ana undoes the comment she made while Ben replies to it; `undo_first` puts her undo first in
+/// the log. Whichever comes second is refused, and its author is told.
+fn undo_races_a_reply(undo_first: bool) {
+    let (mut server, mut eds) = room(&["Ana", "Ben"]);
+    eds[0].select(body(1, 0), body(1, 4));
+    let made = eds[0].submit("review.newComment", json!({"text": "why?"}), 100).expect("the comment is shared");
+    server.share(&mut eds, 0, &made, T0, 110);
+    settle(&mut server, &mut eds, T0 + 100, 200);
+    let id = *eds[1].co.shared().comments.keys().next().expect("Ben sees the comment");
+
+    let undone = undo(&mut eds[0], 300).expect("Ana's undo is made on what she sees");
+    let reply = eds[1].submit("review.reply", json!({"id": id, "text": "because"}), 300).expect("Ben's reply is made on what he sees");
+    if undo_first {
+        server.share(&mut eds, 0, &undone, T0 + 300, 310);
+        server.share(&mut eds, 1, &reply, T0 + 301, 320);
+    } else {
+        server.share(&mut eds, 1, &reply, T0 + 300, 310);
+        server.share(&mut eds, 0, &undone, T0 + 301, 320);
+    }
+    settle(&mut server, &mut eds, T0 + 1_000, 1_000);
+    agree(&eds);
+    let shared = eds[1].co.shared().clone();
+    assert_eq!(orphans(&shared), Vec::<String>::new(), "undo first: {undo_first}");
+    let second = usize::from(undo_first);
+    assert!(!eds[second].notices().is_empty(), "undo first: {undo_first}: the one refused is told");
+    if undo_first {
+        assert!(shared.comments.is_empty(), "the comment is undone, and the reply to it refused");
+    } else {
+        assert_eq!(shared.comments.len(), 2, "the reply came first, so the comment stays");
+    }
+}
+
+#[test]
+fn undo_of_a_comment_racing_a_reply_leaves_no_orphan_in_either_order() {
+    undo_races_a_reply(true);
+    undo_races_a_reply(false);
+}
+
+/// Ana undoes the list she made while Ben puts another paragraph in it.
+fn undo_races_a_list_in_use(undo_first: bool) {
+    let (mut server, mut eds) = room(&["Ana", "Ben"]);
+    eds[0].caret(body(1, 0));
+    let made = eds[0].submit("para.bullets", json!({}), 100).expect("the list is shared");
+    server.share(&mut eds, 0, &made, T0, 110);
+    move_caret(&mut server, &mut eds, 0, body(0, 0), T0 + 100, 200);
+    settle(&mut server, &mut eds, T0 + 200, 300);
+
+    let undone = undo(&mut eds[0], 400).expect("Ana's undo is made on what she sees");
+    eds[1].caret(body(3, 0));
+    let used = eds[1].submit("para.bullets", json!({}), 400).expect("Ben's bullets join Ana's list");
+    if undo_first {
+        server.share(&mut eds, 0, &undone, T0 + 400, 410);
+        server.share(&mut eds, 1, &used, T0 + 401, 420);
+    } else {
+        server.share(&mut eds, 1, &used, T0 + 400, 410);
+        server.share(&mut eds, 0, &undone, T0 + 401, 420);
+    }
+    settle(&mut server, &mut eds, T0 + 1_000, 1_000);
+    agree(&eds);
+    assert_eq!(orphans(eds[1].co.shared()), Vec::<String>::new(), "undo first: {undo_first}");
+    let second = usize::from(undo_first);
+    assert!(!eds[second].notices().is_empty(), "undo first: {undo_first}: the one refused is told");
+}
+
+#[test]
+fn undo_of_a_list_racing_its_use_leaves_no_orphan_in_either_order() {
+    undo_races_a_list_in_use(true);
+    undo_races_a_list_in_use(false);
+}
+
+#[test]
+fn undo_says_how_many_document_parts_it_left() {
+    let (mut server, mut eds) = room(&["Ana", "Ben"]);
+    let a = eds[0].submit("layout.margins", json!({"preset": "narrow"}), 100).expect("Ana's margins are shared");
+    server.share(&mut eds, 0, &a, T0, 110);
+    let b = eds[1].submit("layout.margins", json!({"preset": "wide"}), 200).expect("Ben's margins are shared");
+    server.share(&mut eds, 1, &b, T0 + 100, 210);
+    settle(&mut server, &mut eds, T0 + 1_000, 1_000);
+
+    let refused = undo(&mut eds[0], 2_000);
+    assert!(matches!(refused, Err(WordLiveError::History(HistoryError::Left { .. }))), "Ben changed the page since");
+    assert_eq!(eds[0].notices(), vec![LiveNotice::UndoLeft { blocks: 0, parts: 1 }], "Ana is told the page setup was left");
+}
+
+#[test]
+fn undo_brings_back_several_removed_paragraphs_in_order() {
+    let (mut server, mut eds) = room(&["Ana", "Ben"]);
+    let start = body_texts(&eds[0]);
+    eds[0].select(body(1, 0), body(4, 0));
+    let cut = eds[0].submit("text.delete", json!({}), 100).expect("the deletion is shared");
+    server.share(&mut eds, 0, &cut, T0, 110);
+    assert!(eds[1].co.shared().body.len() < start.len() - 2, "the paragraphs are gone");
+    let b = eds[1].type_at(body(0, 0), "Ben ", 200);
+    server.share(&mut eds, 1, &b, T0 + 100, 210);
+
+    let undone = undo(&mut eds[0], 300).expect("the deletion is undone");
+    server.share(&mut eds, 0, &undone, T0 + 300, 310);
+    settle(&mut server, &mut eds, T0 + 1_000, 1_000);
+    agree(&eds);
+    let now = body_texts(&eds[1]);
+    assert_eq!(now[1..], start[1..], "every paragraph is back, in order");
+    assert_eq!(now[0], format!("Ben {}", start[0]), "Ben's typing stays");
+    assert!(eds[0].notices().is_empty(), "nothing was left alone");
+}
+
+/// Ana runs `command`, undoes it, and redoes it: the document is as the command left it on
+/// every editor, with nothing named that is not there.
+fn redo_brings_back_whole(command: &str, params: Value, select: (Pos, Pos)) {
+    let (mut server, mut eds) = room(&["Ana", "Ben"]);
+    eds[0].select(select.0, select.1);
+    let made = eds[0].submit(command, params, 100).expect("the command is shared");
+    server.share(&mut eds, 0, &made, T0, 110);
+    settle(&mut server, &mut eds, T0 + 100, 200);
+    let done = eds[1].co.shared().clone();
+
+    let undone = undo(&mut eds[0], 300).expect("undo");
+    server.share(&mut eds, 0, &undone, T0 + 300, 310);
+    let redone = redo(&mut eds[0], 400).expect("redo");
+    server.share(&mut eds, 0, &redone, T0 + 400, 410);
+    settle(&mut server, &mut eds, T0 + 1_000, 1_000);
+    agree(&eds);
+    let shared = eds[1].co.shared();
+    assert_eq!(orphans(shared), Vec::<String>::new(), "{command}");
+    assert_eq!(shared.comments.len(), done.comments.len(), "{command}: the comments are back");
+    assert_eq!(shared.parts.len(), done.parts.len(), "{command}: the parts are back");
+    assert_eq!(shared.numbering, done.numbering, "{command}: the lists are back");
+    assert_eq!(body_texts_of(shared), body_texts_of(&done), "{command}");
+    assert_eq!(named(shared), named(&done), "{command}: the body names them again");
+    assert!(eds[0].notices().is_empty(), "{command}: nothing was left alone");
+}
+
+#[test]
+fn redo_brings_back_a_footnote_a_comment_and_a_list_whole() {
+    redo_brings_back_whole("references.footnote", json!({"text": "a note"}), (body(1, 4), body(1, 4)));
+    redo_brings_back_whole("review.newComment", json!({"text": "why?"}), (body(1, 0), body(1, 4)));
+    redo_brings_back_whole("para.bullets", json!({}), (body(1, 0), body(1, 0)));
 }

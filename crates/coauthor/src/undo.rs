@@ -25,7 +25,7 @@ use wordcraft_doc::{Block, Comment, Document, Part, PartKind, Revision, Style, T
 
 use crate::apply::{block_at, blocks_of, set_doc_part};
 use crate::diff::doc_parts_differing;
-use crate::entry::{BlocksEntry, DocPart, Entry, Op, map_revisions};
+use crate::entry::{BlocksEntry, DocPart, Entry, Op, WireBlock, map_revisions};
 use crate::{
     BlockId, BlockOp, Change, Container, ContainerChange, DocIds, DocPartKind, HistoryError, Participant, STALE_MS, SharedState, build_entry,
 };
@@ -40,7 +40,7 @@ pub(crate) const TYPING_LABEL: &str = "Typing";
 /// One block an action changed. `before` is `None` for a block the action made, `after` for one
 /// it removed. Undo puts `before` back only while the block is at `after_version` with `after`
 /// as its content; a removed block comes back after `anchor` (`None`: at the start of
-/// `container`).
+/// `container`), with new identities for it and for the blocks `nested` in it (F3).
 #[derive(Clone, Debug, PartialEq)]
 pub struct GuardedBlock {
     pub container: Container,
@@ -49,6 +49,9 @@ pub struct GuardedBlock {
     pub before: Option<Arc<Block>>,
     pub after: Option<Arc<Block>>,
     pub after_version: u64,
+    /// For a removed table, the identities the blocks in its cells had, at any depth, in
+    /// document order: the rest of the history names them, and follows them when it comes back.
+    pub nested: Vec<BlockId>,
 }
 
 /// One document-level thing an action changed, before and after (`None`: not there).
@@ -145,6 +148,9 @@ impl UndoAction {
 pub struct UndoReport {
     /// Blocks others changed or hold since the action.
     pub left: usize,
+    /// Document-level parts (a style, the page setup, a list, a comment, a part) others changed
+    /// since the action.
+    pub parts: usize,
 }
 
 /// An undo or redo handed out, waiting for its entry to be applied.
@@ -319,14 +325,14 @@ impl PersonalHistory {
             if plan.held == 0 {
                 stack.pop_back();
             }
-            return Err(HistoryError::Left { blocks: plan.left });
+            return Err(HistoryError::Left { blocks: plan.left, parts: plan.parts_left });
         }
         let entry = build_entry(state, &plan.target, &plan.change, author, me, new_ids).map_err(|e| HistoryError::Failed(e.to_string()))?;
         let label = stack.pop_back().map(|a| a.label).unwrap_or_default();
         let (blocks, revisions) = plan.renamed(&entry);
         self.rename(&blocks, &revisions);
         self.pending = Some(Pending { redo, label });
-        Ok((entry, UndoReport { left: plan.left }))
+        Ok((entry, UndoReport { left: plan.left, parts: plan.parts_left }))
     }
 
     /// The person's own undo or redo is not someone else's change: an earlier action whose
@@ -375,6 +381,11 @@ impl PersonalHistory {
                     && let Some(new) = blocks.get(table)
                 {
                     *table = *new;
+                }
+                for id in &mut block.nested {
+                    if let Some(new) = blocks.get(id) {
+                        *id = *new;
+                    }
                 }
             }
             for id in &mut action.revisions {
@@ -487,7 +498,9 @@ impl Recorder<'_> {
         let before = old.map(|b| retable(b, self.was_revs, table).unwrap_or_else(|| b.clone()));
         let after = new.map(|b| retable(b, self.now_revs, table).unwrap_or_else(|| b.clone()));
         let after_version = if new.is_some() { self.after.ids.version(id) } else { 0 };
-        self.action.blocks.push(GuardedBlock { container, id, anchor, before, after, after_version });
+        // A table that goes takes its cells with it; they come back with it.
+        let nested = if new.is_none() { self.before.ids.nested_in(id) } else { Vec::new() };
+        self.action.blocks.push(GuardedBlock { container, id, anchor, before, after, after_version, nested });
     }
 
     /// Parts made or removed, with their blocks, and parts reshaped.
@@ -727,15 +740,29 @@ struct Plan {
     change: Change,
     left: usize,
     held: usize,
+    /// Document-level parts left alone.
+    parts_left: usize,
     /// For each container, the old identities of the blocks of each insert, in op order.
     inserts: BTreeMap<Container, Vec<Vec<BlockId>>>,
     /// For each part brought back, in `change.parts_created` order, its blocks' old identities.
     parts: Vec<Vec<BlockId>>,
     /// The tracked-change records brought back, in the order the entry adds them.
     revisions: Vec<BlockId>,
+    /// The old identities of the blocks nested in each table brought back, by its own.
+    nested: BTreeMap<BlockId, Vec<BlockId>>,
 }
 
 impl Plan {
+    /// Old identities of `old` and what it holds, paired with those the entry gave them.
+    fn pair(&self, old: &[BlockId], new: &[(BlockId, WireBlock)], out: &mut BTreeMap<BlockId, BlockId>) {
+        for (old, (new, wire)) in old.iter().zip(new) {
+            out.insert(*old, *new);
+            if let Some(nested) = self.nested.get(old) {
+                out.extend(nested.iter().zip(&wire.nested).map(|(old, (new, _))| (*old, *new)));
+            }
+        }
+    }
+
     /// The new identity of every block and record the entry brings back, by its old one.
     fn renamed(&self, entry: &Entry) -> (BTreeMap<BlockId, BlockId>, BTreeMap<BlockId, BlockId>) {
         let (mut blocks, mut revisions) = (BTreeMap::new(), BTreeMap::new());
@@ -747,12 +774,12 @@ impl Plan {
                 if let Op::Insert { blocks: new, .. } = op
                     && let Some(old) = groups.next()
                 {
-                    blocks.extend(old.iter().zip(new).map(|(old, (new, _))| (*old, *new)));
+                    self.pair(old, new, &mut blocks);
                 }
             }
         }
         for (part, old) in sent.parts_created.iter().zip(&self.parts) {
-            blocks.extend(old.iter().zip(&part.blocks).map(|(old, (new, _))| (*old, *new)));
+            self.pair(old, &part.blocks, &mut blocks);
         }
         revisions.extend(self.revisions.iter().zip(&sent.revisions_added).map(|(old, (new, _))| (*old, *new)));
         (blocks, revisions)
@@ -773,6 +800,7 @@ fn plan(action: &UndoAction, state: &SharedState, me: Participant) -> Plan {
         change: Change::default(),
         left: 0,
         held: 0,
+        parts_left: 0,
         failed: false,
         target_revs: Vec::new(),
         brought: Vec::new(),
@@ -803,6 +831,7 @@ struct Planner<'a> {
     change: Change,
     left: usize,
     held: usize,
+    parts_left: usize,
     /// Something the action did cannot be taken back.
     failed: bool,
     /// The tracked-change records the target has, in its order.
@@ -820,6 +849,12 @@ struct Planner<'a> {
 }
 
 impl Planner<'_> {
+    /// A document-level part others changed since is left.
+    fn leave_part(&mut self) {
+        self.parts_left += 1;
+        self.failed = true;
+    }
+
     fn leave(&mut self, fit: Fit) {
         self.left += 1;
         self.failed = true;
@@ -849,7 +884,7 @@ impl Planner<'_> {
                 }
                 (Some(record), None) if here.is_none() => brought.push((*id, record.clone())),
                 (None, None) => {}
-                _ => self.failed = true,
+                _ => self.leave_part(),
             }
         }
         self.target_revs = current.iter().filter(|id| !dropped.contains(id)).copied().collect();
@@ -882,7 +917,7 @@ impl Planner<'_> {
                     }
                 }
                 (None, None) => {}
-                _ => self.failed = true,
+                _ => self.leave_part(),
             }
         }
     }
@@ -984,7 +1019,7 @@ impl Planner<'_> {
         match part {
             GuardedDocPart::Style { id, before, after } => {
                 if doc.styles.get(id) != after.as_deref() {
-                    self.failed = true;
+                    self.leave_part();
                     return;
                 }
                 let sheet = Arc::make_mut(&mut self.target.styles);
@@ -999,7 +1034,7 @@ impl Planner<'_> {
             GuardedDocPart::Part { before, after } => {
                 let kind = kind_of(after);
                 if doc_part(doc, kind).as_ref() != Some(&**after) {
-                    self.failed = true;
+                    self.leave_part();
                     return;
                 }
                 set_doc_part(&mut self.target, before);
@@ -1007,7 +1042,7 @@ impl Planner<'_> {
             }
             GuardedDocPart::Num { id, before, after } => {
                 if doc.numbering.nums.iter().find(|n| n.id == *id) != after.as_ref() {
-                    self.failed = true;
+                    self.leave_part();
                     return;
                 }
                 let numbering = Arc::make_mut(&mut self.target.numbering);
@@ -1017,7 +1052,7 @@ impl Planner<'_> {
             }
             GuardedDocPart::Abstract { id, before, after } => {
                 if doc.numbering.abstracts.iter().find(|n| n.id == *id) != after.as_ref() {
-                    self.failed = true;
+                    self.leave_part();
                     return;
                 }
                 let numbering = Arc::make_mut(&mut self.target.numbering);
@@ -1027,7 +1062,7 @@ impl Planner<'_> {
             }
             GuardedDocPart::Comment { id, before, after } => {
                 if doc.comments.get(id) != after.as_ref() {
-                    self.failed = true;
+                    self.leave_part();
                     return;
                 }
                 match before {
@@ -1063,9 +1098,11 @@ impl Planner<'_> {
                 change: Change::default(),
                 left: action.blocks.len(),
                 held: self.held,
+                parts_left: action.doc_parts.len(),
                 inserts: BTreeMap::new(),
                 parts: Vec::new(),
                 revisions: Vec::new(),
+                nested: BTreeMap::new(),
             };
         }
         let mut inserts: BTreeMap<Container, Vec<Vec<BlockId>>> = BTreeMap::new();
@@ -1075,7 +1112,18 @@ impl Planner<'_> {
             self.ops.entry(group.container).or_default().push(BlockOp::Insert { after: group.anchor, blocks });
         }
         self.change.containers = std::mem::take(&mut self.ops).into_iter().map(|(container, ops)| ContainerChange { container, ops }).collect();
-        Plan { target: self.target, change: self.change, left: self.left, held: self.held, inserts, parts, revisions: self.brought }
+        let nested = action.blocks.iter().filter(|b| b.after.is_none() && !b.nested.is_empty()).map(|b| (b.id, b.nested.clone())).collect();
+        Plan {
+            target: self.target,
+            change: self.change,
+            left: self.left,
+            held: self.held,
+            parts_left: self.parts_left,
+            inserts,
+            parts,
+            revisions: self.brought,
+            nested,
+        }
     }
 }
 
