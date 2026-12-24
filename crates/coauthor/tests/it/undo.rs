@@ -589,7 +589,7 @@ fn table_change_then_undo_twice(command: &str, select: (Pos, Pos)) {
     eds[0].select(select.0, select.1);
     let changed = eds[0].submit(command, json!({}), 200).expect("the table change is shared");
     server.share(&mut eds, 0, &changed, T0 + 100, 210);
-    assert_ne!(cell_texts(&eds[1], TABLE).len(), start.len() * 2, "{command} changed the table");
+    assert_ne!(cell_texts(&eds[1], TABLE).len(), start.len(), "{command} changed the table");
 
     for k in 0..2u64 {
         let now = 1_000 + k * 1_000;
