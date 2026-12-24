@@ -36,7 +36,9 @@ pub fn build_entry(
         for op in &c.ops {
             ops.push(builder.op(op, depth)?);
         }
-        builder.entry.containers.push(ContainerOps { container: c.container, ops });
+        let at_start = c.ops.iter().any(|op| matches!(op, BlockOp::Insert { after: None, .. }));
+        let first = (at_start && c.container != Container::Body).then(|| state.ids.id_at(&c.container, 0)).flatten();
+        builder.entry.containers.push(ContainerOps { container: c.container, first, ops });
     }
     for id in &change.parts_created {
         let part = after.parts.get(id).ok_or_else(|| unknown(id))?;
@@ -296,11 +298,17 @@ fn doc_parts(before: &Document, after: &Document, change: &Change, entry: &mut B
                 let (old, new) = (&before.numbering, &after.numbering);
                 let was: BTreeMap<u32, _> = old.nums.iter().map(|n| (n.id, n)).collect();
                 let now: BTreeMap<u32, _> = new.nums.iter().map(|n| (n.id, n)).collect();
-                entry.numbering.extend(new.nums.iter().filter(|n| was.get(&n.id) != Some(n)).map(|n| NumberingOp::SetNum(n.clone())));
+                entry.numbering.extend(new.nums.iter().filter_map(|n| match was.get(&n.id) {
+                    None => Some(NumberingOp::AddNum(n.clone())),
+                    Some(old) => (*old != n).then(|| NumberingOp::SetNum(n.clone())),
+                }));
                 entry.numbering.extend(old.nums.iter().filter(|n| !now.contains_key(&n.id)).map(|n| NumberingOp::RemoveNum(n.id)));
                 let was: BTreeMap<u32, _> = old.abstracts.iter().map(|a| (a.id, a)).collect();
                 let now: BTreeMap<u32, _> = new.abstracts.iter().map(|a| (a.id, a)).collect();
-                entry.numbering.extend(new.abstracts.iter().filter(|a| was.get(&a.id) != Some(a)).map(|a| NumberingOp::SetAbstract(a.clone())));
+                entry.numbering.extend(new.abstracts.iter().filter_map(|a| match was.get(&a.id) {
+                    None => Some(NumberingOp::AddAbstract(a.clone())),
+                    Some(old) => (*old != a).then(|| NumberingOp::SetAbstract(a.clone())),
+                }));
                 entry.numbering.extend(old.abstracts.iter().filter(|a| !now.contains_key(&a.id)).map(|a| NumberingOp::RemoveAbstract(a.id)));
             }
             DocPartKind::Settings => entry.doc_parts.push(DocPart::Settings(Box::new(after.settings.clone()))),

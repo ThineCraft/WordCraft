@@ -3,3 +3,4 @@ mod audit;
 mod diff;
 mod entry;
 mod ids;
+mod renumber;

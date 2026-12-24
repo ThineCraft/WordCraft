@@ -1278,3 +1278,35 @@ fn next_shape_id_accounts_for_shapes_in_note_separators() {
     }
     assert_eq!(allocated, 3);
 }
+
+#[test]
+fn renumbering_changes_only_the_numbers_listed() {
+    let note = |id| InlineObject::NoteRef { kind: para::NoteKind::Footnote, id, custom: String::new() };
+    let text_box = InlineObject::Shape {
+        kind: para::ShapeKind::TextBox,
+        w: 144.0,
+        h: 72.0,
+        fill: None,
+        stroke: None,
+        stroke_width: 0.0,
+        float: Default::default(),
+        story: Some(7),
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    };
+    let mut p = Paragraph::new();
+    for object in [note(2), note(3), text_box] {
+        p.insert_object(0, object, &CharProps::default()).unwrap();
+    }
+    let mut block = Block::Para(p);
+    let before = block.clone();
+    edit::renumber_block(&mut block, &edit::Renumber::default());
+    assert_eq!(block, before);
+    edit::renumber_block(&mut block, &edit::Renumber { notes: [(2, 9)].into(), ..Default::default() });
+    let objects = &block.as_para().unwrap().objects;
+    let notes: Vec<u32> = objects.iter().filter_map(|o| if let InlineObject::NoteRef { id, .. } = o { Some(*id) } else { None }).collect();
+    assert!(notes.contains(&9) && notes.contains(&3) && !notes.contains(&2));
+    // A box the map doesn't list keeps its story.
+    assert!(objects.iter().any(|o| o.text_boxes().contains(&7)));
+}

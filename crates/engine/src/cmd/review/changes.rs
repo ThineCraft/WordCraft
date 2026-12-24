@@ -991,6 +991,33 @@ fn retain_referenced_revisions(doc: &mut wordcraft_doc::Document) {
     }
 }
 
+/// Removes those of the records `gone` (indexes into [`wordcraft_doc::Document::revisions`])
+/// that nothing in `doc` names any more, and renumbers what names the later ones. Returns the
+/// indexes removed. A live co-authoring editor applies another editor's removal with this.
+pub fn remove_revision_records(doc: &mut wordcraft_doc::Document, gone: &std::collections::BTreeSet<u32>) -> std::collections::BTreeSet<u32> {
+    let mut removed: std::collections::BTreeSet<u32> = gone.iter().copied().filter(|i| (*i as usize) < doc.revisions.len()).collect();
+    collect_doc_revisions(doc, &mut |idx| {
+        removed.remove(&idx);
+        true
+    });
+    if removed.is_empty() {
+        return removed;
+    }
+    let mut remap = Vec::with_capacity(doc.revisions.len());
+    let mut kept = Vec::with_capacity(doc.revisions.len());
+    for (old, record) in (0u32..).zip(std::mem::take(&mut doc.revisions)) {
+        if removed.contains(&old) {
+            remap.push(None);
+        } else {
+            remap.push(u32::try_from(kept.len()).ok());
+            kept.push(record);
+        }
+    }
+    doc.revisions = kept;
+    rewrite_doc_revisions(doc, &remap);
+    removed
+}
+
 /// Accept or Reject All; with `stopTracking`, Track Changes is turned off as well.
 pub(super) fn resolve_all_then(s: &mut Session, v: &Value, accept: bool) -> CmdResult {
     let out = resolve_all(s, accept)?;

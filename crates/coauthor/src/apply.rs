@@ -12,6 +12,7 @@ use std::sync::Arc;
 use wordcraft_doc::{Block, Blocks, Document, PARA_WALK_DEPTH, Part, Table};
 
 use crate::entry::{BlocksEntry, DocPart, Entry, MediaRef, NumberingOp, Op, StyleOp, WireBlock, map_revisions};
+use crate::renumber::{self, remove_revisions};
 use crate::{BlockId, CoauthorError, Container, DocIds, Holds, Participant};
 
 /// What every editor of a live room holds alike: the document and what goes beside it.
@@ -176,6 +177,12 @@ fn keep(state: &mut SharedState, applying: Applying) -> Applied {
 /// stamp is checked (blocks exist, versions, anchors, identities); then the holds, which may.
 fn apply_blocks(state: &mut SharedState, entry: &BlocksEntry, applying: Applying) -> Applied {
     let who = applying.participant;
+    // Numbers someone else took since the entry was made are changed first, alike everywhere.
+    let entry = match renumber::prepare(state, entry) {
+        Ok(entry) => entry,
+        Err(no) => return Applied { effect: Err(no), read_stamp: false },
+    };
+    let entry = &*entry;
     let Checked { touched, take } = match check_blocks(state, entry, who) {
         Ok(checked) => checked,
         Err(no) => return Applied { effect: Err(no), read_stamp: false },
@@ -251,7 +258,10 @@ fn check_blocks(state: &SharedState, entry: &BlocksEntry, who: Participant) -> R
             check.touched.extend(ids.nested_in(id));
         }
     }
-    remove_revisions(&entry.revisions_removed)?;
+    let mut removed = BTreeSet::new();
+    if let Some(id) = entry.revisions_removed.iter().find(|id| ids.revision_index(**id).is_none() || !removed.insert(**id)) {
+        return Err(invalid(format!("tracked change {id:?} cannot be removed")));
+    }
     for (id, _) in &entry.revisions_added {
         check.fresh(*id)?;
     }
@@ -260,7 +270,7 @@ fn check_blocks(state: &SharedState, entry: &BlocksEntry, who: Participant) -> R
             return Err(invalid(format!("tracked change {id:?} is unknown")));
         }
     }
-    settle_numbers(doc, entry)?;
+
     if has_repeats_u32(&entry.parts_created.iter().map(|p| p.id).collect::<Vec<_>>()) {
         return Err(invalid("a part is made twice"));
     }
@@ -551,6 +561,18 @@ impl Work {
             let numbering = Arc::make_mut(&mut self.doc.numbering);
             for op in &entry.numbering {
                 match op {
+                    NumberingOp::AddNum(num) => {
+                        if numbering.nums.iter().any(|n| n.id == num.id) {
+                            return Err(format!("list {} is taken", num.id));
+                        }
+                        numbering.nums.push(num.clone());
+                    }
+                    NumberingOp::AddAbstract(a) => {
+                        if numbering.abstracts.iter().any(|n| n.id == a.id) {
+                            return Err(format!("abstract list {} is taken", a.id));
+                        }
+                        numbering.abstracts.push(a.clone());
+                    }
                     NumberingOp::SetNum(num) => match numbering.nums.iter_mut().find(|n| n.id == num.id) {
                         Some(n) => *n = num.clone(),
                         None => numbering.nums.push(num.clone()),
@@ -573,6 +595,8 @@ impl Work {
         for id in &entry.comments_removed {
             self.doc.comments.remove(id);
         }
+        // Last, so that the blocks just placed are renumbered with the rest.
+        remove_revisions(&mut self.doc, &mut self.ids, &entry.revisions_removed);
         Ok(())
     }
 
@@ -711,27 +735,4 @@ fn set_doc_part(doc: &mut Document, part: &DocPart) {
             sheet.latent_styles.clone_from(latent_styles);
         }
     }
-}
-
-// Task 4 wires these three: renumbering numbers two people chose alike (D480) and removing
-// tracked-change records (P9). Until then an entry that needs them has no effect.
-
-/// Makes the part ids the entry chose free, renumbering a taken one with its references.
-fn settle_numbers(doc: &Document, entry: &BlocksEntry) -> Result<(), NoEffect> {
-    for part in &entry.parts_created {
-        if doc.parts.contains_key(&part.id) && !entry.parts_removed.contains(&part.id) {
-            return renumber_block(part.id);
-        }
-    }
-    Ok(())
-}
-
-/// Stub: renumbers a part another entry has taken since, in the blocks that refer to it.
-fn renumber_block(part: u32) -> Result<(), NoEffect> {
-    Err(invalid(format!("part {part} is taken; renumbering is not supported yet")))
-}
-
-/// Stub: removes tracked-change records, renumbering the runs that point at later ones.
-fn remove_revisions(removed: &[BlockId]) -> Result<(), NoEffect> {
-    if removed.is_empty() { Ok(()) } else { Err(invalid("removing tracked changes is not supported yet")) }
 }

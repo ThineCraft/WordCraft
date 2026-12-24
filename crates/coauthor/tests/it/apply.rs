@@ -13,15 +13,15 @@ use wordcraft_coauthor::{
 use wordcraft_doc::{Block, CharProps, Document, Paragraph, PartKind, Path, Pos, StoryRef, Table, TextBody, para_block};
 use wordcraft_engine::{Selection, Session};
 
-const ANA: Participant = 1;
-const BEN: Participant = 2;
+pub(crate) const ANA: Participant = 1;
+pub(crate) const BEN: Participant = 2;
 
-fn para(text: &str) -> Arc<Block> {
+pub(crate) fn para(text: &str) -> Arc<Block> {
     para_block(Paragraph::with_text(text, CharProps::default()))
 }
 
 /// Three paragraphs, a two by two table, a last paragraph.
-fn base() -> Document {
+pub(crate) fn base() -> Document {
     let mut d = Document::new();
     let mut table = Table::new(2, 2, 300.0);
     for (r, row) in table.rows.iter_mut().enumerate() {
@@ -34,20 +34,20 @@ fn base() -> Document {
 }
 
 /// Two editors of one room, and each participant's identity maker.
-struct Room {
-    one: SharedState,
-    two: SharedState,
-    makers: BTreeMap<Participant, IdMaker>,
+pub(crate) struct Room {
+    pub(crate) one: SharedState,
+    pub(crate) two: SharedState,
+    pub(crate) makers: BTreeMap<Participant, IdMaker>,
 }
 
 impl Room {
-    fn new() -> Room {
+    pub(crate) fn new() -> Room {
         let one = SharedState::from_base(base()).unwrap();
         Room { two: one.clone(), one, makers: BTreeMap::new() }
     }
 
     /// The entry `who` makes by running `edit` on what is shown on the first editor.
-    fn edit(&mut self, who: Participant, edit: impl FnOnce(&mut Session)) -> (Entry, Document) {
+    pub(crate) fn edit(&mut self, who: Participant, edit: impl FnOnce(&mut Session)) -> (Entry, Document) {
         let mut s = Session::new(self.one.doc.clone());
         edit(&mut s);
         let (change, _) = find_changes(&self.one.doc, &s.doc, &self.one.ids);
@@ -57,7 +57,7 @@ impl Room {
     }
 
     /// Sends `entry` through the log, stamped `stamp`, to both editors; they must agree.
-    fn send(&mut self, who: Participant, stamp: i64, entry: &Entry) -> Applied {
+    pub(crate) fn send(&mut self, who: Participant, stamp: i64, entry: &Entry) -> Applied {
         let entry = decode(&encode(entry).unwrap()).unwrap();
         let applying = Applying { participant: who, stamp_ms: Some(stamp) };
         let one = apply(&mut self.one, &entry, applying);
@@ -67,7 +67,7 @@ impl Room {
         one
     }
 
-    fn body(&self, index: u32) -> BlockId {
+    pub(crate) fn body(&self, index: u32) -> BlockId {
         self.one.ids.id_at(&Container::Body, index).unwrap()
     }
 
@@ -76,11 +76,11 @@ impl Room {
     }
 }
 
-fn run(s: &mut Session, command: &str, params: Value) {
+pub(crate) fn run(s: &mut Session, command: &str, params: Value) {
     s.run(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
 }
 
-fn caret(s: &mut Session, block: usize, off: usize) {
+pub(crate) fn caret(s: &mut Session, block: usize, off: usize) {
     s.sel = Selection::caret(Pos::body(block, off));
 }
 
@@ -299,6 +299,7 @@ fn a_removed_identity_is_never_used_again() {
             author: "person 1".into(),
             containers: vec![ContainerOps {
                 container,
+                first: None,
                 ops: vec![Op::Insert { after: None, blocks: vec![(made, WireBlock { block: (*para("back")).clone(), nested: Vec::new() })] }],
             }],
             ..BlocksEntry::default()
@@ -316,7 +317,7 @@ fn by_hand(containers: Vec<ContainerOps>, parts_created: Vec<NewPart>, holds: Ve
 }
 
 fn body_ops(ops: Vec<Op>) -> Vec<ContainerOps> {
-    vec![ContainerOps { container: Container::Body, ops }]
+    vec![ContainerOps { container: Container::Body, first: None, ops }]
 }
 
 #[test]

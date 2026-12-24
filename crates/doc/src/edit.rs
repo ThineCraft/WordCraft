@@ -517,20 +517,66 @@ fn restyle_block(b: &mut Block, from: &str, to: &Option<String>, depth: usize) -
     }
 }
 
-/// What [`Document::adopt_with`] renumbers in another document's content: media keys, lists,
-/// note and comment stories, comment ids, text boxes (one it doesn't bring is dropped), revisions
-/// (after ours, at `rev`; an id past the `revs` it brings is dropped) and styles (those kept under new ids; unstyled paragraphs take
-/// `default_style` when it's given).
+/// New numbers for what a block refers to: live co-authoring tells apart numbers two people
+/// chose alike. A number a map does not list stays as it is.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Renumber {
+    /// Keys of [`Document::media`].
+    pub media: BTreeMap<String, String>,
+    /// List ids ([`crate::numbering::Num::id`]).
+    pub nums: BTreeMap<u32, u32>,
+    /// Abstract list ids. No block refers to one; lists do.
+    pub abstracts: BTreeMap<u32, u32>,
+    /// Footnote and endnote parts.
+    pub notes: BTreeMap<u32, u32>,
+    /// Every other part: headers, footers, text boxes and comment stories.
+    pub parts: BTreeMap<u32, u32>,
+    /// Comment ids.
+    pub comments: BTreeMap<u32, u32>,
+    /// Indexes into [`Document::revisions`].
+    pub revisions: BTreeMap<u32, u32>,
+}
+
+impl Renumber {
+    pub fn is_empty(&self) -> bool {
+        *self == Renumber::default()
+    }
+}
+
+/// Rewrites every number `map` lists in `block`, at any table depth.
+pub fn renumber_block(block: &mut Block, map: &Renumber) {
+    let get = |m: &BTreeMap<u32, u32>, id: u32| m.get(&id).copied().unwrap_or(id);
+    let styles = BTreeMap::new();
+    Relink {
+        media: &map.media,
+        num: &|id| get(&map.nums, id),
+        note: &|id| get(&map.notes, id),
+        comment: &|id| get(&map.comments, id),
+        story: &|id| Some(get(&map.parts, id)),
+        header: &|id| get(&map.parts, id),
+        perms: 0,
+        revision: &|r| Some(get(&map.revisions, r)),
+        styles: &styles,
+        default_style: None,
+    }
+    .block(block);
+}
+
+/// What [`Document::adopt_with`] and [`renumber_block`] rewrite in a block: media keys, lists,
+/// note and comment stories, comment ids, text boxes (`story` returning `None` drops one),
+/// header and footer stories of sections, revisions (`revision` returning `None` drops the
+/// mark) and styles (those kept under new ids; unstyled paragraphs take `default_style` when
+/// it's given).
 struct Relink<'a> {
     media: &'a BTreeMap<String, String>,
-    nums: &'a BTreeMap<u32, u32>,
-    notes: &'a BTreeMap<u32, u32>,
-    comments: &'a BTreeMap<u32, u32>,
-    boxes: &'a BTreeMap<u32, Part>,
+    num: &'a dyn Fn(u32) -> u32,
+    note: &'a dyn Fn(u32) -> u32,
+    comment: &'a dyn Fn(u32) -> u32,
+    story: &'a dyn Fn(u32) -> Option<u32>,
+    header: &'a dyn Fn(u32) -> u32,
     /// Added to permission range ids: ours come first.
     perms: u32,
-    rev: u32,
-    revs: u32,
+    revision: &'a dyn Fn(u32) -> Option<u32>,
     styles: &'a BTreeMap<String, String>,
     default_style: Option<&'a str>,
 }
@@ -578,13 +624,26 @@ impl Relink<'_> {
         if let Some(n) = n.as_mut()
             && n.num != 0
         {
-            n.num = self.nums.get(&n.num).copied().unwrap_or(0);
+            n.num = (self.num)(n.num);
         }
     }
 
-    /// Our id for the other document's revision `r`, if it has one.
+    /// The new index of revision `r`, if it has one.
     fn rev_id(&self, r: u32) -> Option<u32> {
-        if r < self.revs { self.rev.checked_add(r) } else { None }
+        (self.revision)(r)
+    }
+
+    /// The header and footer stories of a section, and of its earlier formatting.
+    fn headers(&self, mut section: &mut crate::SectionProps) {
+        loop {
+            for set in [&mut section.headers, &mut section.footers] {
+                for id in [&mut set.default, &mut set.first, &mut set.even].into_iter().flatten() {
+                    *id = (self.header)(*id);
+                }
+            }
+            let Some(change) = section.fmt_change.as_deref_mut() else { break };
+            section = &mut change.old;
+        }
     }
 
     fn shift_change<T>(&self, c: &mut Option<Box<crate::props::PropChange<T>>>) {
@@ -627,6 +686,7 @@ impl Relink<'_> {
         }
         if let Some(s) = p.section.as_deref_mut() {
             self.shift_change(&mut s.fmt_change);
+            self.headers(s);
         }
         match (p.props.num_change.as_ref().and_then(|c| self.rev_id(c.rev)), p.props.num_change.as_mut()) {
             (Some(v), Some(c)) => c.rev = v,
@@ -639,8 +699,6 @@ impl Relink<'_> {
     }
 
     fn object(&self, o: &mut InlineObject, depth: usize) {
-        // An id that names nothing here becomes one that names nothing at all.
-        let map = |m: &BTreeMap<u32, u32>, id: &mut u32| *id = m.get(id).copied().unwrap_or(u32::MAX);
         match o {
             InlineObject::Image { media, .. } => {
                 if let Some(k) = self.media.get(media.as_str()) {
@@ -660,14 +718,17 @@ impl Relink<'_> {
                 }
             }
             InlineObject::Group { children, .. } if depth < MAX_BOX_DEPTH => children.iter_mut().for_each(|c| self.object(&mut c.obj, depth + 1)),
-            InlineObject::NoteRef { id, .. } => map(self.notes, id),
-            InlineObject::CommentStart { id } | InlineObject::CommentEnd { id } => map(self.comments, id),
+            InlineObject::NoteRef { id, .. } => *id = (self.note)(*id),
+            InlineObject::CommentStart { id } | InlineObject::CommentEnd { id } => *id = (self.comment)(*id),
             InlineObject::PermStart { id, .. } | InlineObject::PermEnd { id } => *id = id.saturating_add(self.perms),
             _ => {}
         }
-        for story in o.text_box_slots() {
-            if story.is_some_and(|id| !self.boxes.contains_key(&id)) {
-                *story = None;
+        // A group's slots are its members', however deep: once, at the top.
+        if depth == 0 {
+            for story in o.text_box_slots() {
+                if let Some(id) = *story {
+                    *story = (self.story)(id);
+                }
             }
         }
     }
@@ -1456,15 +1517,17 @@ impl Document {
         // Its permission ranges are numbered after ours, so no end of theirs closes one of ours.
         let first_perm = perm_end(self.body.iter().chain(self.parts.values().flat_map(|p| p.blocks.iter()))).max(*perms);
         *perms = first_perm.saturating_add(perm_end(src.body.iter().chain(src.parts.values().flat_map(|p| p.blocks.iter()))));
+        // An id that names nothing here becomes one that names nothing at all.
+        let or_nothing = |m: &BTreeMap<u32, u32>, id: u32| m.get(&id).copied().unwrap_or(u32::MAX);
         let link = Relink {
             media: &media,
-            nums: &nums,
-            notes: &notes,
-            comments: &comments,
-            boxes: &boxes,
+            num: &|id| nums.get(&id).copied().unwrap_or(0),
+            note: &|id| or_nothing(&notes, id),
+            comment: &|id| or_nothing(&comments, id),
+            story: &|id| boxes.contains_key(&id).then_some(id),
+            header: &|id| id,
             perms: first_perm,
-            rev,
-            revs,
+            revision: &rev_id,
             styles: &renamed,
             default_style: default_style.as_deref(),
         };

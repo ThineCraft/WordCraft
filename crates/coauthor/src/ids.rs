@@ -263,6 +263,16 @@ impl DocIds {
         Ok(())
     }
 
+    /// Forgets the tracked-change records at `removed`; their identities are never used again.
+    pub(crate) fn drop_revisions(&mut self, removed: &BTreeSet<u32>) {
+        let mut index = 0u32;
+        self.revisions.retain(|_| {
+            let keep = !removed.contains(&index);
+            index = index.saturating_add(1);
+            keep
+        });
+    }
+
     pub fn revision_id(&self, index: u32) -> Option<BlockId> {
         self.revisions.get(index as usize).copied()
     }

@@ -82,6 +82,11 @@ pub struct BlocksEntry {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ContainerOps {
     pub container: Container,
+    /// For an insert at the start of a part or cell: the block that was first there. Another
+    /// person's entry may have renumbered the part or moved the cell's row since; the insert
+    /// goes where this block now is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first: Option<BlockId>,
     pub ops: Vec<Op>,
 }
 
@@ -191,6 +196,10 @@ pub enum StyleOp {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub enum NumberingOp {
+    /// A new list; renumbered when its id is taken by then (D480).
+    AddNum(Num),
+    /// A new abstract list; renumbered when its id is taken by then (D480).
+    AddAbstract(AbstractNum),
     SetNum(Num),
     RemoveNum(u32),
     SetAbstract(AbstractNum),

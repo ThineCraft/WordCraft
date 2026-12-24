@@ -34,6 +34,7 @@ fn full_blocks() -> BlocksEntry {
         containers: vec![
             ContainerOps {
                 container: Container::Body,
+                first: None,
                 ops: vec![
                     Op::Replace { id: BlockId(0, 1), base_version: 3, block: Box::new(wire(para("replaced"))) },
                     Op::Insert { after: Some(BlockId(0, 1)), blocks: vec![(id(2), WireBlock { block: table(), nested: vec![(id(3), 0)] })] },
@@ -42,6 +43,7 @@ fn full_blocks() -> BlocksEntry {
             },
             ContainerOps {
                 container: Container::Cell { table: BlockId(0, 4), row: 1, cell: 0 },
+                first: Some(BlockId(0, 9)),
                 ops: vec![Op::Insert { after: None, blocks: vec![(id(4), wire(para("in a cell")))] }],
             },
         ],
@@ -55,6 +57,8 @@ fn full_blocks() -> BlocksEntry {
         revisions_removed: vec![BlockId(0, 1)],
         styles: vec![StyleOp::Set(Box::new(Style { id: "Quote".into(), name: "Quote".into(), ..Style::default() })), StyleOp::Remove("Old".into())],
         numbering: vec![
+            NumberingOp::AddNum(Num { id: 6, abstract_id: 3, ..Num::default() }),
+            NumberingOp::AddAbstract(AbstractNum { id: 3, ..AbstractNum::default() }),
             NumberingOp::SetNum(Num { id: 5, abstract_id: 2, ..Num::default() }),
             NumberingOp::RemoveNum(4),
             NumberingOp::SetAbstract(AbstractNum { id: 2, ..AbstractNum::default() }),

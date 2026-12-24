@@ -10,6 +10,7 @@ mod entry;
 mod error;
 mod holds;
 mod ids;
+mod renumber;
 mod session_data;
 
 pub use apply::{Applied, Applying, NoEffect, SharedState, apply};
