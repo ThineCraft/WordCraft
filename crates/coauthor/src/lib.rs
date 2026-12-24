@@ -19,6 +19,7 @@ mod renumber;
 mod restore;
 mod save;
 mod session_data;
+mod undo;
 
 pub use apply::{Applied, Applying, NoEffect, SharedState, apply};
 pub use build::build_entry;
@@ -39,6 +40,7 @@ pub use ids::{Container, DocIds};
 pub use notice::{CheckpointFailure, LiveNotice};
 pub use save::{MediaSource, SaveStamp, TicketAnswer, WordCheckpoint, checkpoint_bytes, save_stamp};
 pub use session_data::{MAX_SESSION_DATA_BYTES, SessionData};
+pub use undo::{GuardedBlock, GuardedDocPart, PERSONAL_HISTORY_ACTIONS, PersonalHistory, StoryShape, UndoAction, UndoReport};
 
 /// A person's number in the live room.
 pub type Participant = u32;

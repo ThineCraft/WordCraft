@@ -22,6 +22,7 @@ use crate::draft::{Draft, block_size};
 use crate::editor::{CrashNote, LostText, WordLiveEditor};
 use crate::entry::{Entry, NumberingOp, map_revisions};
 use crate::save::checkpoint_of;
+use crate::undo::{PersonalHistory, TYPING_LABEL, action_from_applied};
 use crate::{
     BlockId, BlockOp, Change, CheckpointFailure, CoauthorError, DocIds, HistoryError, Holds, LiveNotice, MediaHashes, MediaSource, Participant,
     STALE_MS, SessionData, SharedState, TicketAnswer, WordCheckpoint, WordLiveError, build_entry, encode, find_changes, fingerprint, unshareable,
@@ -162,6 +163,10 @@ pub struct WordCoauthor {
     /// The person's old shown copy, written when the room archives an expired return, for the
     /// archive ticket that follows.
     archived: Option<WordCheckpoint>,
+    /// The person's own actions, for personal Undo and Redo (D484).
+    history: PersonalHistory,
+    /// The label of the action the draft's changes belong to.
+    draft_label: Option<String>,
 }
 
 impl WordCoauthor {
@@ -196,6 +201,8 @@ impl WordCoauthor {
             hashes: MediaHashes::default(),
             media: None,
             archived: None,
+            history: PersonalHistory::default(),
+            draft_label: None,
         })
     }
 
@@ -229,6 +236,8 @@ impl WordCoauthor {
         editor.take_over(&mut self.editor);
         self.editor = editor;
         self.behind = true;
+        // The history names blocks and versions of the state just left (D484).
+        self.history.clear();
         Ok(())
     }
 
@@ -251,11 +260,11 @@ impl WordCoauthor {
             self.show(session);
         }
         match id {
-            "edit.undo" => return self.history_move(false, 1),
-            "edit.redo" => return self.history_move(true, 1),
+            "edit.undo" => return self.history_move(session, false, 1, now_ms).map(|step| (Value::Null, step)),
+            "edit.redo" => return self.history_move(session, true, 1, now_ms).map(|step| (Value::Null, step)),
             "edit.undoTo" => {
                 let count = params.get("count").and_then(Value::as_u64).unwrap_or(1).max(1);
-                return self.history_move(false, count);
+                return self.history_move(session, false, count, now_ms).map(|step| (Value::Null, step));
             }
             _ => {}
         }
@@ -396,6 +405,28 @@ impl WordCoauthor {
         &self.editor.state().holds
     }
 
+    /// Takes back the person's newest own action (D484): an ordinary entry that puts back what
+    /// the action changed, where others have not changed it since and nobody else holds it.
+    /// What was left alone is told in [`LiveNotice::UndoLeft`]. The session shows the result.
+    pub fn undo(&mut self, session: &mut Session, now_ms: u64) -> Result<Step, WordLiveError> {
+        self.history_move(session, false, 1, now_ms)
+    }
+
+    /// Brings back the person's newest undone action, as [`Self::undo`] does.
+    pub fn redo(&mut self, session: &mut Session, now_ms: u64) -> Result<Step, WordLiveError> {
+        self.history_move(session, true, 1, now_ms)
+    }
+
+    /// The labels of the person's own actions Undo would take back, newest first.
+    pub fn undo_labels(&self) -> Vec<String> {
+        self.history.undo_labels()
+    }
+
+    /// The labels of the person's own actions Redo would bring back, newest first.
+    pub fn redo_labels(&self) -> Vec<String> {
+        self.history.redo_labels()
+    }
+
     /// Where the bytes of pictures named by entries come from, for checkpoints.
     pub fn set_media_source(&mut self, source: Box<dyn MediaSource>) {
         self.media = Some(source);
@@ -511,13 +542,103 @@ impl WordCoauthor {
         WordLiveError::Refused(notice)
     }
 
-    /// Personal Undo and Redo (D484) come with personal history; until something is recorded
-    /// there, there is nothing of the person's own to take back.
-    fn history_move(&mut self, redo: bool, count: u64) -> Result<(Value, Step), WordLiveError> {
-        let _ = count;
-        let error = if redo { HistoryError::NothingToRedo } else { HistoryError::NothingToUndo };
-        self.notices.push(LiveNotice::UndoRefused { reason: error.to_string() });
-        Err(error.into())
+    /// Personal Undo or Redo (D484), `count` times (F37); stops early, keeping what was done,
+    /// when one cannot go. The session shows the result, the caret kept in its block.
+    fn history_move(&mut self, session: &mut Session, redo: bool, count: u64, now_ms: u64) -> Result<Step, WordLiveError> {
+        if self.behind {
+            self.show(session);
+        }
+        self.author.clone_from(&session.author);
+        let mut step = Step::default();
+        let moved = self.history_steps(redo, count, now_ms, &mut step);
+        if moved.is_err() {
+            // The draft sent first still goes, at the next tick.
+            self.outbox.append(&mut step.send);
+        }
+        self.behind = true;
+        self.show(session);
+        moved?;
+        self.housekeeping(now_ms, &mut step);
+        Ok(self.outbox_first(step))
+    }
+
+    fn history_steps(&mut self, redo: bool, count: u64, now_ms: u64, step: &mut Step) -> Result<(), WordLiveError> {
+        let Some(me) = self.me() else { return Err(LocalError::NotLive.into()) };
+        if self.client.phase() != Phase::Live {
+            return Err(LocalError::NotLive.into());
+        }
+        if !self.client.can_edit() {
+            return Err(LocalError::ReadOnly.into());
+        }
+        // Typing still in the draft is part of the newest action.
+        self.flush(now_ms, step);
+        if !self.draft.is_empty() {
+            return Err(self.refuse_history(HistoryError::Waiting));
+        }
+        for done in 0..count {
+            if let Err(error) = self.history_step(redo, me, now_ms, step) {
+                if done == 0 {
+                    return Err(error);
+                }
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// One undo or redo, sent as an ordinary entry; the history is as it was if it cannot go.
+    fn history_step(&mut self, redo: bool, me: Participant, now_ms: u64, step: &mut Step) -> Result<(), WordLiveError> {
+        let saved = self.history.clone();
+        let before = self.editor.state().clone();
+        let comments_before: Vec<u32> = before.doc.comments.keys().copied().collect();
+        let prepared = {
+            let (client, history, author, state) = (&mut self.client, &mut self.history, &self.author, self.editor.state());
+            let mut new_ids = |count: u32| client.new_ids(count);
+            if redo { history.prepare_redo(state, me, author, &mut new_ids) } else { history.prepare_undo(state, me, author, &mut new_ids) }
+        };
+        let (entry, report) = prepared.map_err(|error| self.refuse_history(error))?;
+        let payload = match encode(&entry) {
+            Ok(payload) => payload,
+            Err(CoauthorError::OversizedPayload { .. }) => {
+                self.history = saved;
+                return Err(self.refuse(LiveNotice::TooLarge));
+            }
+            Err(error) => {
+                self.history = saved;
+                return Err(error.into());
+            }
+        };
+        let makes_numbers = makes_numbers(&entry, &comments_before);
+        match self.local(&entry, payload, makes_numbers, now_ms) {
+            Ok(sent) => step.send.extend(sent.send),
+            Err(LocalError::TooLarge) => {
+                self.history = saved;
+                return Err(self.refuse(LiveNotice::TooLarge));
+            }
+            Err(error) => {
+                self.history = saved;
+                return Err(error.into());
+            }
+        }
+        self.history.finish(&entry, &before, self.editor.state());
+        if report.left > 0 {
+            self.notices.push(LiveNotice::UndoLeft { blocks: report.left });
+        }
+        if let Entry::Blocks(blocks) = &entry {
+            for id in &blocks.holds {
+                self.last_edit.insert(*id, now_ms);
+            }
+        }
+        Ok(())
+    }
+
+    /// The notice for an undo or redo that did not go.
+    fn refuse_history(&mut self, error: HistoryError) -> WordLiveError {
+        self.notices.push(match error {
+            HistoryError::Left { blocks } => LiveNotice::UndoLeft { blocks },
+            _ => LiveNotice::UndoRefused { reason: error.to_string() },
+        });
+        error.into()
     }
 
     /// Who holds `id` other than the person, with a hold that is not stale by the log time the
@@ -587,7 +708,11 @@ impl WordCoauthor {
             self.put_back(session, before_doc, before_sel);
             return Err(self.refuse(notice));
         }
+        let label = action_label(session, command);
         if self.draftable(&change, command) {
+            if self.draft.is_empty() {
+                self.draft_label = Some(label);
+            }
             for (id, block) in replaced_paragraphs(&change) {
                 self.draft.put(id, block, now_ms);
                 self.last_edit.insert(id, now_ms);
@@ -631,8 +756,12 @@ impl WordCoauthor {
             }
         };
         let makes_numbers = makes_numbers(&entry, &shared_comments_before);
+        let before_state = self.editor.state().clone();
         match self.local(&entry, payload, makes_numbers, now_ms) {
-            Ok(sent) => step.send.extend(sent.send),
+            Ok(sent) => {
+                step.send.extend(sent.send);
+                self.history.record(action_from_applied(&label, &entry, &before_state, self.editor.state()));
+            }
             Err(LocalError::TooLarge) => {
                 self.put_back(session, before_doc, before_sel);
                 return Err(self.refuse(LiveNotice::TooLarge));
@@ -738,13 +867,18 @@ impl WordCoauthor {
                 return;
             }
         };
+        let before_state = self.editor.state().clone();
         if let Ok(sent) = self.local(&entry, payload, false, now_ms) {
             step.send.extend(sent.send);
+            let label = self.draft_label.take().unwrap_or_else(|| TYPING_LABEL.to_owned());
+            self.history.record(action_from_applied(&label, &entry, &before_state, self.editor.state()));
             let last = self.draft.last_edit_ms();
             for id in self.draft.ids().collect::<Vec<_>>() {
                 self.last_edit.insert(id, last);
             }
             self.draft.clear();
+            // Typing goes on as one action only while the caret stays in its paragraph.
+            self.history.caret_in(self.caret);
         }
     }
 
@@ -850,6 +984,10 @@ impl WordCoauthor {
     /// Remembers the paragraph the caret is in; the session shows [`Self::shown`].
     fn note_caret(&mut self, session: &Session) {
         self.caret = self.shown_ids.pos_to_block(&self.shown, &session.sel.focus).map(|(id, _)| id);
+        // Typing still in the draft belongs to its run, wherever the caret went since.
+        if self.draft.is_empty() {
+            self.history.caret_in(self.caret);
+        }
     }
 
     fn set_shown(&mut self, session: &mut Session, doc: Document, ids: Arc<DocIds>, sel: Selection) {
@@ -953,7 +1091,9 @@ impl WordCoauthor {
             let (Some(key), Some(was)) = (sent.key, sent.numbers.as_mut()) else { continue };
             let Some(now) = self.editor.own_result(key).map(|r| r.numbers.clone()) else { continue };
             if now != *was {
-                self.draft.renumber(&delta(was, &now));
+                let delta = delta(was, &now);
+                self.draft.renumber(&delta);
+                self.history.renumber(&delta);
                 *was = now;
             }
         }
@@ -1010,6 +1150,15 @@ fn failure(error: &CoauthorError) -> CheckpointFailure {
 struct CheckpointFailures {
     told: BTreeSet<CheckpointFailure>,
     waiting: Vec<LiveNotice>,
+}
+
+/// What the person's history calls a change: the label the command gave its own undo step.
+fn action_label(session: &Session, command: Option<&str>) -> String {
+    session
+        .undo_label()
+        .map(str::to_owned)
+        .or_else(|| command.and_then(|id| session.registry.get(id)).map(|spec| spec.label.to_owned()))
+        .unwrap_or_else(|| "Edit".to_owned())
 }
 
 /// The paragraphs a draftable change replaces, with their new content.

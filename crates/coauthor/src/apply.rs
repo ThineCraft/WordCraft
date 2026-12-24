@@ -717,7 +717,7 @@ impl Work {
     }
 }
 
-fn set_doc_part(doc: &mut Document, part: &DocPart) {
+pub(crate) fn set_doc_part(doc: &mut Document, part: &DocPart) {
     match part {
         DocPart::Settings(settings) => doc.settings = (**settings).clone(),
         DocPart::LastSection(section) => doc.last_section = section.clone(),

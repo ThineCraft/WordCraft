@@ -7,3 +7,4 @@ mod renumber;
 mod room;
 mod save;
 mod support;
+mod undo;

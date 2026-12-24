@@ -143,11 +143,12 @@ pub fn find_changes(before: &Document, after: &Document, ids: &DocIds) -> (Chang
     change.comments_changed = after.comments.iter().filter(|(id, c)| before.comments.get(id) != Some(c)).map(|(id, _)| *id).collect();
     change.comments_removed = before.comments.keys().filter(|id| !after.comments.contains_key(id)).copied().collect();
     change.media_added = after.media.keys().filter(|key| !before.media.contains_key(*key)).cloned().collect();
-    change.doc_parts = doc_parts(before, after);
+    change.doc_parts = doc_parts_differing(before, after);
     (change, finder.stats)
 }
 
-fn doc_parts(before: &Document, after: &Document) -> Vec<DocPartKind> {
+/// The document-level parts that differ between two documents.
+pub(crate) fn doc_parts_differing(before: &Document, after: &Document) -> Vec<DocPartKind> {
     use DocPartKind as Kind;
     [
         (Kind::Styles, !Arc::ptr_eq(&before.styles, &after.styles) && before.styles != after.styles),
