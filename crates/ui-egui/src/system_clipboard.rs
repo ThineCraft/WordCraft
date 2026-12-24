@@ -236,6 +236,22 @@ pub(crate) fn offer_or_copy_text(ctx: &egui::Context, items: &[ClipItem], plain_
     matches!(result, Ok(Written::Written))
 }
 
+/// Puts plain `text` on the clipboard; false when the clipboard refused it.
+pub(crate) fn copy_plain(ctx: &egui::Context, text: &str) -> bool {
+    match ClipboardHandle::of(ctx).offer(&[ClipItem::Text(Arc::from(text))]) {
+        Ok(_) => true,
+        // As Copy does when the system clipboard is out of reach (#10254).
+        Err(ClipboardError::Unavailable) => {
+            ctx.copy_text(text.to_owned());
+            true
+        }
+        Err(error) => {
+            log::warn!("clipboard: {error}");
+            false
+        }
+    }
+}
+
 /// Put what Copy or Cut returned on the system clipboard: a lone picture as an image with its
 /// HTML and text; anything else as text, HTML and RTF (equations as MathML, #816; a lone
 /// equation in the MathML formats too, #1297; formatting for other programs, #1523).

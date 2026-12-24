@@ -15,11 +15,63 @@
 //! (with `{"network": true}` on a line, downloading is already on) `{"demoPacks": "store"}` uses a real font store, as the desktop app does, in a new temporary
 //! folder rather than the person's, or in `"storeDir"` given on the same line (with
 //! `CRAFT_LANGUAGE_PACK_INDEX` for a local pack index).
+//! A line `{"livePeople": true}` opens a pretend live room with two other people in it.
 
 use craft::automation::control::{ControlChannel, ControlRequest};
+use wordcraft_doc::{Path, Pos, StoryRef};
 use wordcraft_engine::Session;
+use wordcraft_ui_egui::live::{LiveLink, OtherPlace, ShownNotice};
 use wordcraft_ui_egui::{Services, WordApp};
 
+/// Two other people, each holding a paragraph, with a caret or selection in it. Edits go nowhere.
+struct PretendRoom {
+    notices: std::cell::RefCell<Vec<ShownNotice>>,
+}
+
+impl LiveLink for PretendRoom {
+    fn may_edit(&self) -> bool {
+        true
+    }
+    fn offline(&self) -> bool {
+        false
+    }
+    fn submit(&self, _: &mut Session, _: &str, _: &serde_json::Value) -> Result<serde_json::Value, String> {
+        Ok(serde_json::json!({}))
+    }
+    fn undo(&self, _: &mut Session) -> Result<(), String> {
+        Ok(())
+    }
+    fn redo(&self, _: &mut Session) -> Result<(), String> {
+        Ok(())
+    }
+    fn after_frame(&self, _: &mut Session) -> Option<std::time::Duration> {
+        None
+    }
+    fn others(&self) -> Vec<OtherPlace> {
+        let person = |participant, name: &str, initials: &str, colour, paragraph: u32, from, to| OtherPlace {
+            participant,
+            name: name.into(),
+            initials: initials.into(),
+            colour,
+            caret: Some(Pos::body(paragraph as usize, to)),
+            anchor: Some(Pos::body(paragraph as usize, from)),
+            holds: vec![(StoryRef::Body, Path(vec![paragraph]))],
+        };
+        vec![
+            person(2, "Ana Example", "AE", egui::Color32::from_rgb(0x8a, 0x2b, 0x8f), 2, 12, 12),
+            person(3, "Ben Example", "BE", egui::Color32::from_rgb(0x0b, 0x6e, 0x4f), 4, 4, 30),
+        ]
+    }
+    fn take_notices(&self) -> Vec<ShownNotice> {
+        self.notices.take()
+    }
+    fn undo_labels(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn redo_labels(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
 static READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn main() {
@@ -56,6 +108,13 @@ fn main() {
     let mut app = WordApp::new(Session::new(doc), Services::default()).with_control(ControlChannel::new(rx));
     if lines.first().is_some_and(|l| l.get("startScreen").is_some()) {
         app.start_screen();
+    }
+    if lines.iter().any(|l| l.get("livePeople").is_some()) {
+        let notices = vec![
+            ShownNotice::HeldBy { name: "Ana Example".into() },
+            ShownNotice::LostRace { name: "Ben Example".into(), text: "my own words".into() },
+        ];
+        app.live = Some(Box::new(PretendRoom { notices: notices.into() }));
     }
     let w = lines.iter().find_map(|l| l.get("width").and_then(|v| v.as_f64())).unwrap_or(1440.0) as f32;
     let h = lines.iter().find_map(|l| l.get("height").and_then(|v| v.as_f64())).unwrap_or(900.0) as f32;

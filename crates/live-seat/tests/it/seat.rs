@@ -675,3 +675,33 @@ fn a_page_with_another_format_is_told_so() {
     assert_eq!(notices(&out), vec![json!({"kind":"incompatible"})]);
     assert!(!seat.is_active());
 }
+
+#[test]
+fn carets_travel_as_presence_and_show_the_others() {
+    let (mut ben, _) = opened(Arc::default(), 10);
+    let mut session = Session::new(Document::new());
+    join_live(&mut ben, &mut session, 3, 10);
+    ben.handle(LivePageMsg::People(vec![person(2, "Ann")]), 20);
+    session.sel = Selection::caret(Pos::body(2, 4));
+    let out = ben.after_frame(&mut session, 200);
+    let note = sends(&out).into_iter().find(|frame| frame["type"] == "presence").expect("the caret is sent");
+    let note = note["payload"].as_str().unwrap().to_string();
+    session.sel = Selection::caret(Pos::body(2, 5));
+    let out = ben.after_frame(&mut session, 250);
+    assert!(sends(&out).iter().all(|frame| frame["type"] != "presence"), "not within 100 ms");
+    assert!(ben.next_wake().is_some_and(|wake| wake.as_millis() <= 100), "the app is asked to run again for it");
+
+    // Ann's caret, as the room relays it: the same note from participant 2.
+    let relayed = |payload: Json| LivePageMsg::Frame(json!({"type":"presence","participant":2,"payload":payload}).to_string());
+    ben.handle(relayed(json!(note)), 300);
+    let others = ben.others();
+    assert_eq!(others.len(), 1, "a person with a caret and no paragraph is shown");
+    assert_eq!((others[0].name.as_str(), others[0].holds.len()), ("Ann", 0));
+    assert_eq!((others[0].caret.clone(), others[0].anchor.clone()), (Some(Pos::body(2, 4)), Some(Pos::body(2, 4))));
+
+    ben.handle(relayed(Json::Null), 400);
+    assert!(ben.others().is_empty(), "a cleared note takes the caret away");
+    ben.handle(relayed(json!(note)), 500);
+    ben.handle(LivePageMsg::Closed, 600);
+    assert!(ben.others().is_empty(), "carets are not shown while the connection is down");
+}

@@ -196,6 +196,7 @@ impl WordApp {
             files_locked: _,
             // The host's live room is the page's, one per browser tab.
             live: _,
+            live_ui: _,
             zotero: _,
             ctx: _,
             read_aloud_error: _,

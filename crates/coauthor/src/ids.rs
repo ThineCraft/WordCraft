@@ -347,6 +347,13 @@ impl DocIds {
     /// Where paragraph `id` is now, with `off` brought inside its text. `None` for a table or a
     /// block that is gone.
     pub fn block_to_pos(&self, doc: &Document, id: BlockId, off: usize) -> Option<Pos> {
+        let (story, path) = self.block_path(id)?;
+        let off = doc.para(story, &path)?.clamp(off);
+        Some(Pos::new(story, path, off))
+    }
+
+    /// The story and path of block `id`, paragraph or table; `None` for a block that is gone.
+    pub fn block_path(&self, id: BlockId) -> Option<(StoryRef, Path)> {
         let (mut container, index) = self.locate(id)?;
         // The path, last index first.
         let mut path = vec![index];
@@ -362,9 +369,7 @@ impl DocIds {
                 }
             };
             path.reverse();
-            let path = Path(path);
-            let off = doc.para(story, &path)?.clamp(off);
-            return Some(Pos::new(story, path, off));
+            return Some((story, Path(path)));
         }
         None
     }

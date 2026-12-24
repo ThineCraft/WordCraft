@@ -24,8 +24,9 @@ use crate::entry::{Entry, NumberingOp, map_revisions};
 use crate::save::checkpoint_of;
 use crate::undo::{PersonalHistory, TYPING_LABEL, action_from_applied};
 use crate::{
-    BlockId, BlockOp, Change, CheckpointFailure, CoauthorError, DocIds, HistoryError, Holds, LiveNotice, MediaHashes, MediaSource, Participant,
-    STALE_MS, SessionData, SharedState, TicketAnswer, WordCheckpoint, WordLiveError, build_entry, encode, find_changes, fingerprint, unshareable,
+    BlockId, BlockOp, Change, CheckpointFailure, CoauthorError, DocIds, HistoryError, Holds, LiveNotice, MIN_PRESENCE_INTERVAL_MS, MediaHashes,
+    MediaSource, Participant, PresenceNote, STALE_MS, SessionData, SharedState, TicketAnswer, WordCheckpoint, WordLiveError, build_entry, encode,
+    find_changes, fingerprint, unshareable,
 };
 
 /// Typing is sent at most this often (D477).
@@ -172,6 +173,10 @@ pub struct WordCoauthor {
     /// Pictures the person's sent entries named, whose bytes the host still has to upload:
     /// (SHA-256 in hex, type, bytes).
     uploads: Vec<(String, String, Arc<Vec<u8>>)>,
+    /// The caret last given to the client, and when.
+    presence: Option<(PresenceNote, u64)>,
+    /// A moved caret waits for [`MIN_PRESENCE_INTERVAL_MS`] to pass.
+    presence_waiting: bool,
 }
 
 impl WordCoauthor {
@@ -209,6 +214,8 @@ impl WordCoauthor {
             history: PersonalHistory::default(),
             draft_label: None,
             uploads: Vec::new(),
+            presence: None,
+            presence_waiting: false,
         })
     }
 
@@ -426,6 +433,46 @@ impl WordCoauthor {
     /// told.
     pub fn media_failed(&mut self, sha256: &str) {
         self.notices.push(LiveNotice::MediaFailed { sha256: sha256.to_owned() });
+    }
+
+    /// The person's caret as a presence frame to send, when it moved since the last one and
+    /// [`MIN_PRESENCE_INTERVAL_MS`] passed. Call it after [`Self::sync_outside`], so the session
+    /// shows what was shared. A caret outside a paragraph says nothing.
+    pub fn presence(&mut self, session: &Session, now_ms: u64) -> Option<String> {
+        self.presence_waiting = false;
+        if !self.shown_once || self.behind {
+            return None;
+        }
+        let at = |pos: &Pos| self.shown_ids.pos_to_block(&self.shown, pos);
+        let caret = at(&session.sel.focus)?;
+        let note = PresenceNote { caret, anchor: at(&session.sel.anchor).unwrap_or(caret) };
+        if let Some((sent, at_ms)) = &self.presence {
+            if *sent == note {
+                return None;
+            }
+            if now_ms.saturating_sub(*at_ms) < MIN_PRESENCE_INTERVAL_MS {
+                self.presence_waiting = true;
+                return None;
+            }
+        }
+        // While not live the client keeps the newest note and sends it on rejoining.
+        let frame = self.client.presence(note.encode()).ok()?;
+        self.presence = Some((note, now_ms));
+        frame
+    }
+
+    /// Whether a moved caret waits to be sent, so the host should call [`Self::presence`] soon.
+    pub fn presence_waiting(&self) -> bool {
+        self.presence_waiting
+    }
+
+    /// Where `note`'s caret and selection anchor are in the document the session was last
+    /// shown; `None` when the caret's paragraph is gone.
+    pub fn place(&self, note: &PresenceNote) -> Option<(Pos, Pos)> {
+        let at = |(id, off): (BlockId, usize)| self.shown_ids.block_to_pos(&self.shown, id, off);
+        let caret = at(note.caret)?;
+        let anchor = at(note.anchor).unwrap_or_else(|| caret.clone());
+        Some((caret, anchor))
     }
 
     /// Takes back the person's newest own action (D484): an ordinary entry that puts back what
@@ -1041,6 +1088,10 @@ impl WordCoauthor {
     /// After the client handled a frame or a base: settles own entries, turns events into
     /// notices, and checks the draft against what the person now holds.
     fn after_step(&mut self, step: &Step) {
+        // Others' carets change nothing in the document, so the session is not shown again.
+        if !step.events.is_empty() && step.events.iter().all(|e| matches!(e, Event::Presence { .. })) {
+            return;
+        }
         self.behind = true;
         self.renumber_draft();
         let mut returned: Option<usize> = None;

@@ -54,6 +54,7 @@ pub mod keys;
 pub mod keytips;
 pub(crate) mod language_packs;
 pub mod live;
+mod live_draw;
 mod local_time;
 pub mod md_source;
 pub mod mini_toolbar;
@@ -527,6 +528,8 @@ pub struct WordApp {
     /// The live room this window edits the document in with others, while one is open ([`live`]):
     /// document commands go through it instead of the session. Set by the host each frame.
     pub live: Option<Box<dyn live::LiveLink>>,
+    /// The room's words beside the caret and the offer to copy lost text.
+    pub(crate) live_ui: live::LiveUi,
     /// The document's fonts that aren't installed, for the status bar and the font box, and the
     /// layout they were read from.
     pub missing_fonts: crate::chrome::MissingFontsMemo,

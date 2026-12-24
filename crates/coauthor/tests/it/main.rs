@@ -3,6 +3,7 @@ mod audit;
 mod diff;
 mod entry;
 mod ids;
+mod presence;
 mod renumber;
 mod room;
 mod save;

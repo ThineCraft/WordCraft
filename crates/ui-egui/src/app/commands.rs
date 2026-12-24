@@ -798,6 +798,16 @@ impl WordApp {
                 crate::updates_ui::check(self);
                 Value::Null
             }
+            "ui.live.copyMyText" => {
+                let Some(text) = s("text") else { return Some(Err("`text` is required".into())) };
+                let Some(ctx) = self.ctx.clone() else { return Some(Err("there is no window to copy from yet".into())) };
+                if !system_clipboard::copy_plain(&ctx, text) {
+                    return Some(Err(tl!("The text couldn't be copied. Try again.").to_string()));
+                }
+                // The system clipboard no longer holds what Copy put there.
+                self.clipboard_published = false;
+                json!({"copied": true})
+            }
             "ui.tab" => {
                 let tab = s("tab").unwrap_or("Home").to_string();
                 if tab == "File" {

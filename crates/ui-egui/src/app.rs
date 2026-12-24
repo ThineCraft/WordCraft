@@ -141,6 +141,7 @@ impl WordApp {
             autosave: true,
             files_locked: false,
             live: None,
+            live_ui: Default::default(),
             zotero: zotero::ZoteroLink::default(),
             ctx: None,
             ime_origin: false,

@@ -639,7 +639,7 @@ fn live_selection_screen_rects(app: &mut WordApp, pages: &[PlacedPage]) -> Vec<R
 }
 
 /// Page-point rects on the pages that are on screen, as screen rects.
-fn screen_rects(rects: &[(usize, wordcraft_geom::Rect)], pages: &[PlacedPage]) -> Vec<Rect> {
+pub(crate) fn screen_rects(rects: &[(usize, wordcraft_geom::Rect)], pages: &[PlacedPage]) -> Vec<Rect> {
     rects
         .iter()
         .filter_map(|(page, r)| {
@@ -934,6 +934,8 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
             crate::table_resize::show(app, ui, layout, body);
             crate::ink::show(app, ui, layout, body);
             crate::dialogs_smart_art::frame_button(app, ui, body.pages, layout);
+            // Others' marks: their bars stand in the left margin, over the page's own controls.
+            crate::live_draw::show(app, ui, layout, body, paper_color(app));
             if let Some(pass) = body.pass {
                 ran = true;
                 let response = run_page_tool(app, ui, layout, body, pass);

@@ -10,6 +10,10 @@
 
 use std::time::Duration;
 
+use craft::theme::variant::Tone;
+use craft::ui::contract::{Politeness, Show as _};
+use craft::ui::notices::{Notice, NoticeAction, NoticeLayout};
+use craft::ui::runtime::env::Label;
 use serde_json::Value;
 use wordcraft_doc::{Path, Pos, StoryRef};
 use wordcraft_engine::Session;
@@ -217,8 +221,8 @@ pub fn notice_text(notice: &ShownNotice) -> String {
         ),
         ShownNotice::LostRace { name, .. } => named(
             name,
-            "{name} started editing that paragraph first, so your text there wasn't kept.",
-            "Someone else started editing that paragraph first, so your text there wasn't kept.",
+            "{name} started editing this paragraph first, so your text there wasn't kept.",
+            "Someone else started editing this paragraph first, so your text there wasn't kept.",
         ),
         ShownNotice::NotKept { .. } => tl!("Your text in a paragraph wasn't kept, because you stopped editing it.").to_string(),
         ShownNotice::TooLarge => tl!("That change is too large to share, so it wasn't made. Try a smaller one.").to_string(),
@@ -265,6 +269,69 @@ pub fn notice_text(notice: &ShownNotice) -> String {
     }
 }
 
+/// How long "Name is editing this paragraph" stays beside the caret after a refused edit.
+const HELD_TIP_SECONDS: f64 = 4.0;
+
+/// The most lost text the copy offer keeps.
+const MAX_LOST_BYTES: usize = 1 << 20;
+
+/// What the app is showing of the room's notices beyond the status line.
+#[derive(Default)]
+pub(crate) struct LiveUi {
+    /// The words beside the caret after a refused edit, and when they go (egui's time).
+    held: Option<(String, f64)>,
+    /// Text the person lost, waiting to be copied: what happened, and the text.
+    lost: Option<(String, String)>,
+}
+
+impl LiveUi {
+    /// The words to show beside the caret.
+    pub(crate) fn tip(&self) -> Option<&str> {
+        self.held.as_ref().map(|(text, _)| text.as_str())
+    }
+
+    /// Offers `lost` to copy. Text still waiting from before stays, ahead of it.
+    fn offer(&mut self, message: String, lost: &str) {
+        let text = match self.lost.take() {
+            Some((_, mut earlier)) if earlier.len().saturating_add(lost.len()) < MAX_LOST_BYTES => {
+                earlier.push('\n');
+                earlier.push_str(lost);
+                earlier
+            }
+            _ => lost.to_string(),
+        };
+        self.lost = Some((message, text));
+    }
+}
+
+/// The offer to copy text that was not kept, until it is taken or dismissed. It stays after the
+/// room closes: the text is nowhere else.
+pub(crate) fn show_offer(app: &mut crate::WordApp, ctx: &egui::Context) {
+    let Some((message, _)) = &app.live_ui.lost else { return };
+    let notice = Notice::new(Tone::Warn, Label::from(message.clone()))
+        .layout(NoticeLayout::Card)
+        .button_actions()
+        .action(NoticeAction::new(tl!("Copy my text")))
+        .dismiss()
+        .announce(Politeness::Polite);
+    let out = egui::Area::new(egui::Id::unique("wordcraft.live.offer"))
+        .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -48.0))
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| notice.show(ui))
+        .inner;
+    if out.dismissed {
+        app.live_ui.lost = None;
+    } else if out.action.is_some()
+        && let Some((_, text)) = &app.live_ui.lost
+    {
+        let params = serde_json::json!({ "text": text });
+        match app.run("ui.live.copyMyText", params) {
+            Ok(_) => app.live_ui.lost = None,
+            Err(error) => app.status_long(error),
+        }
+    }
+}
+
 /// Whether `id` goes through the link while a room is open: Undo and Redo, and every command
 /// that changes the document. Commands that change nothing (caret moves, selection, views) run
 /// on the session.
@@ -285,8 +352,32 @@ impl crate::WordApp {
         if let Some(wake) = wake {
             ctx.request_repaint_after(wake);
         }
+        let now = ctx.input(|i| i.time);
+        let mut said = Vec::new();
         for notice in notices {
-            self.status_long(notice_text(&notice));
+            let text = notice_text(&notice);
+            self.status_long(text.clone());
+            match notice {
+                // The offer is its own live region.
+                ShownNotice::LostRace { text: lost, .. } | ShownNotice::NotKept { text: lost } if !lost.is_empty() => {
+                    self.live_ui.offer(text, &lost);
+                }
+                ShownNotice::HeldBy { name } => {
+                    self.live_ui.held = Some((crate::live_draw::editing_label(&name), now + HELD_TIP_SECONDS));
+                    said.push(text);
+                }
+                _ => said.push(text),
+            }
+        }
+        if !said.is_empty() {
+            crate::announce::say(self, said.join(" "));
+        }
+        if let Some((_, until)) = &self.live_ui.held {
+            if now >= *until {
+                self.live_ui.held = None;
+            } else {
+                ctx.request_repaint_after(Duration::from_secs_f64(*until - now));
+            }
         }
     }
 

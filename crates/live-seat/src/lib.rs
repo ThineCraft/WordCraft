@@ -56,8 +56,8 @@ use collab_live::client::{ClientError, Event, LiveConfig, LocalError, Phase, Sta
 use serde_json::{Value as Json, json};
 use sha2::{Digest, Sha256};
 use wordcraft_coauthor::{
-    CheckpointFailure, HistoryError, LiveBase, LiveNotice, MAX_SESSION_DATA_BYTES, MediaSource, TYPING_SEND_MS, TicketAnswer, WORDCRAFT_LIVE_FORMAT,
-    WordCoauthor, WordLiveError,
+    CheckpointFailure, HistoryError, LiveBase, LiveNotice, MAX_SESSION_DATA_BYTES, MIN_PRESENCE_INTERVAL_MS, MediaSource, PresenceNote,
+    TYPING_SEND_MS, TicketAnswer, WORDCRAFT_LIVE_FORMAT, WordCoauthor, WordLiveError,
 };
 use wordcraft_engine::Session;
 use wordcraft_ui_egui::live::{CheckpointProblem, LiveRefusal, OtherPlace, ShownNotice};
@@ -484,6 +484,8 @@ pub struct LiveSeat {
     media: SharedMedia,
     /// Pictures asked of the page on this connection.
     asked_media: BTreeSet<String>,
+    /// Where the others' carets are, as their latest presence notes say.
+    carets: BTreeMap<u32, PresenceNote>,
 }
 
 impl LiveSeat {
@@ -502,6 +504,7 @@ impl LiveSeat {
             shown: VecDeque::new(),
             media: SharedMedia::default(),
             asked_media: BTreeSet::new(),
+            carets: BTreeMap::new(),
         }
     }
 
@@ -632,6 +635,12 @@ impl LiveSeat {
             }
         }
         self.flush(now_ms, &mut out);
+        if let Some(coauthor) = self.coauthor.as_mut()
+            && self.base_loaded
+            && let Some(frame) = coauthor.presence(session, now_ms)
+        {
+            out.push(LiveEditorMsg::Send(frame));
+        }
         self.note_state(false, &mut out);
         out
     }
@@ -642,6 +651,9 @@ impl LiveSeat {
         let coauthor = self.coauthor.as_ref().filter(|_| self.base_loaded)?;
         let me = coauthor.participant();
         let holds = me.is_some_and(|me| coauthor.holds().by_block.values().any(|by| *by == me));
+        if coauthor.presence_waiting() {
+            return Some(Duration::from_millis(MIN_PRESENCE_INTERVAL_MS));
+        }
         (holds || coauthor.waiting() > 0).then(|| Duration::from_millis(TYPING_SEND_MS))
     }
 
@@ -660,33 +672,37 @@ impl LiveSeat {
         self.shown.drain(..).collect()
     }
 
-    /// Other people and the paragraphs they hold, with the page's names and colours. Presence
-    /// (carets) comes later; a holder the page has not named is listed without a name.
+    /// Other people: the paragraphs they hold and where their carets are, with the page's names
+    /// and colours. One the page has not named is listed without a name.
     pub fn others(&self) -> Vec<OtherPlace> {
         let Some(coauthor) = self.coauthor.as_ref().filter(|_| self.base_loaded) else { return Vec::new() };
         let me = coauthor.participant();
         let mut held: BTreeMap<u32, Vec<_>> = BTreeMap::new();
         for (id, who) in &coauthor.holds().by_block {
-            if Some(*who) == me {
-                continue;
-            }
-            if let Some(at) = coauthor.ids().block_to_pos(coauthor.shared(), *id, 0) {
-                held.entry(*who).or_default().push((at.story, at.path));
+            if let Some(at) = coauthor.ids().block_path(*id) {
+                held.entry(*who).or_default().push(at);
             }
         }
+        for participant in self.carets.keys() {
+            held.entry(*participant).or_default();
+        }
         held.into_iter()
+            .filter(|(participant, _)| Some(*participant) != me)
             .map(|(participant, holds)| {
                 let person = self.people.iter().find(|person| person.participant == participant);
+                let place = self.carets.get(&participant).and_then(|note| coauthor.place(note));
+                let (caret, anchor) = place.map(|(caret, anchor)| (Some(caret), Some(anchor))).unwrap_or_default();
                 OtherPlace {
                     participant,
                     name: person.map(|p| p.name.clone()).unwrap_or_default(),
                     initials: person.map(|p| p.initials.clone()).unwrap_or_default(),
                     colour: colour(person.map_or("", |p| p.colour.as_str())),
-                    caret: None,
-                    anchor: None,
+                    caret,
+                    anchor,
                     holds,
                 }
             })
+            .filter(|other| other.caret.is_some() || !other.holds.is_empty())
             .collect()
     }
 
@@ -725,10 +741,15 @@ impl LiveSeat {
             LivePageMsg::Open => {
                 // Pictures not yet arrived are asked for again on the new connection.
                 self.asked_media.clear();
+                // The room sends everyone's caret again.
+                self.carets.clear();
                 let frames = coauthor.connected(now_ms);
                 out.extend(frames.into_iter().map(LiveEditorMsg::Send));
             }
-            LivePageMsg::Closed => coauthor.disconnected(now_ms),
+            LivePageMsg::Closed => {
+                self.carets.clear();
+                coauthor.disconnected(now_ms);
+            }
             LivePageMsg::Frame(frame) => {
                 let result = coauthor.receive(&frame, now_ms);
                 self.after(result, out);
@@ -807,6 +828,7 @@ impl LiveSeat {
         self.expected_base = None;
         self.base_loaded = false;
         self.asked_media.clear();
+        self.carets.clear();
     }
 
     fn load_base(&mut self, base: PageBase, now_ms: u64, out: &mut Vec<LiveEditorMsg>) {
@@ -868,6 +890,17 @@ impl LiveSeat {
         let Some(coauthor) = self.coauthor.as_ref() else { return };
         for event in &step.events {
             match event {
+                Event::Presence { participant, payload } => {
+                    match payload.as_deref().and_then(PresenceNote::decode) {
+                        Some(note) if self.carets.len() < MAX_PEOPLE || self.carets.contains_key(&participant.0) => {
+                            self.carets.insert(participant.0, note);
+                        }
+                        // Cleared, or not a note this editor reads.
+                        _ => {
+                            self.carets.remove(&participant.0);
+                        }
+                    }
+                }
                 Event::LoadBase { revision, at, compact } => {
                     self.expected_base = Some((revision.clone(), at.0));
                     self.compact_base = *compact;
