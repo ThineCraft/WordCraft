@@ -7,12 +7,13 @@
 //! part of the document that came back different. A block that came back as it was is named,
 //! not carried, so it keeps the markup the reader kept for it.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use wordcraft_doc::edit::{Renumber, block_refs, renumber_block};
 use wordcraft_doc::{
     Block, Blocks, BuildingBlock, Comment, CoreProps, CustomProp, Document, NoteSeparators, Numbering, Part, PartKind, Revision, SectionProps,
     Settings, Source, StyleSheet, TextBody,
@@ -28,6 +29,10 @@ const MAX_RESTORED_BLOCKS: usize = 1 << 22;
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Restore {
+    /// How the file's blocks number what the document numbered otherwise: applied to every
+    /// block the file gives before anything below, so that renumbering costs only this.
+    #[serde(skip_serializing_if = "Renumber::is_empty")]
+    maps: Renumber,
     #[serde(skip_serializing_if = "Option::is_none")]
     body: Option<Vec<Piece>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -65,6 +70,9 @@ pub(crate) struct Restore {
     /// Pictures the file names otherwise: the document's key, and the SHA-256 of the bytes.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     media: Vec<(String, String)>,
+    /// Keys the file gives pictures under that the document does not have.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    media_removed: Vec<String>,
 }
 
 /// Part of a list of blocks.
@@ -86,6 +94,95 @@ struct RestoredPart {
     #[serde(default)]
     body: TextBody,
     blocks: Vec<Piece>,
+}
+
+/// Rewrites every number `maps` lists in the body and the parts of `doc`.
+fn renumber(doc: &mut Document, maps: &Renumber) {
+    if maps.is_empty() {
+        return;
+    }
+    let parts = doc.parts.values_mut().flat_map(|p| p.blocks.iter_mut());
+    for block in doc.body.iter_mut().chain(parts) {
+        renumber_block(Arc::make_mut(block), maps);
+    }
+}
+
+/// How often each number the file gave stood where the document had each number.
+struct Votes<K>(BTreeMap<K, BTreeMap<K, u32>>);
+
+impl<K: Ord + Clone> Votes<K> {
+    fn new() -> Votes<K> {
+        Votes(BTreeMap::new())
+    }
+
+    /// The numbers a block names, in order, as the file gave them and as the document had
+    /// them. Lists that do not line up say nothing.
+    fn add(&mut self, read: &[K], own: &[K]) {
+        if read.len() == own.len() {
+            for (read, own) in read.iter().zip(own) {
+                let count = self.0.entry(read.clone()).or_default().entry(own.clone()).or_default();
+                *count = count.saturating_add(1);
+            }
+        }
+    }
+
+    /// The most frequent answer for `read`, the lowest of equals.
+    fn answer(&self, read: &K) -> Option<&K> {
+        let answers = self.0.get(read)?;
+        answers.iter().rev().max_by_key(|(_, count)| **count).map(|(own, _)| own)
+    }
+
+    fn map(&self) -> BTreeMap<K, K> {
+        self.0.keys().filter_map(|read| self.answer(read).filter(|own| *own != read).map(|own| (read.clone(), own.clone()))).collect()
+    }
+}
+
+/// The numbering of `own` as a map from that of `read`, the same document read back from its
+/// file: blocks that stand in the same place say which number became which, and the
+/// references among them which part of one is which part of the other. A wrong answer only
+/// costs size, as what still differs is carried whole.
+fn maps(own: &Document, read: &Document) -> Renumber {
+    let mut media = Votes::<String>::new();
+    let [mut nums, mut notes, mut parts, mut comments, mut revisions] = std::array::from_fn(|_| Votes::<u32>::new());
+    let mut todo: Vec<(&Blocks, &Blocks)> = vec![(&own.body, &read.body)];
+    let mut seen = BTreeSet::new();
+    while let Some((own_blocks, read_blocks)) = todo.pop() {
+        for (own_block, read_block) in own_blocks.iter().zip(read_blocks) {
+            let (o, r) = (block_refs(own_block), block_refs(read_block));
+            media.add(&r.media, &o.media);
+            nums.add(&r.nums, &o.nums);
+            notes.add(&r.notes, &o.notes);
+            parts.add(&r.parts, &o.parts);
+            comments.add(&r.comments, &o.comments);
+            revisions.add(&r.revisions, &o.revisions);
+            // The stories these blocks name are compared in their turn.
+            let mut found: Vec<(u32, u32)> = Vec::new();
+            for (votes, ids) in [(&notes, &r.notes), (&parts, &r.parts)] {
+                found.extend(ids.iter().filter_map(|id| Some((*id, *votes.answer(id)?))));
+            }
+            for id in &r.comments {
+                let theirs = read.comments.get(id).map(|c| c.part);
+                let ours = comments.answer(id).and_then(|id| own.comments.get(id)).map(|c| c.part);
+                found.extend(theirs.zip(ours));
+            }
+            for (read_part, own_part) in found {
+                if let (Some(o), Some(r)) = (own.parts.get(&own_part), read.parts.get(&read_part))
+                    && seen.insert(read_part)
+                {
+                    todo.push((&o.blocks, &r.blocks));
+                }
+            }
+        }
+    }
+    Renumber {
+        media: media.map(),
+        nums: nums.map(),
+        abstracts: BTreeMap::new(),
+        notes: notes.map(),
+        parts: parts.map(),
+        comments: comments.map(),
+        revisions: revisions.map(),
+    }
 }
 
 /// Every top-level block of the body and then of the parts, in order.
@@ -134,7 +231,9 @@ fn hash(bytes: &[u8]) -> String {
 impl Restore {
     /// What reading `file`, written from `own`, does not give back.
     pub(crate) fn between(own: &Document, file: &[u8]) -> Result<Restore, CoauthorError> {
-        let read = wordcraft_docx::read(file).map_err(|e| CoauthorError::Docx(e.to_string()))?;
+        let mut read = wordcraft_docx::read(file).map_err(|e| CoauthorError::Docx(e.to_string()))?;
+        let maps = maps(own, &read);
+        renumber(&mut read, &maps);
         let mut found: HashMap<Vec<u8>, u32> = HashMap::new();
         for (i, block) in (0u32..).zip(pool(&read)) {
             found.entry(json(block.as_ref())?).or_insert(i);
@@ -177,6 +276,7 @@ impl Restore {
                 media.push((key, hash(bytes)));
             }
         }
+        let media_removed = read.media.keys().filter(|key| !own.media.contains_key(*key)).cloned().collect();
         let passthrough_removed = read.passthrough.keys().filter(|key| !own.passthrough.contains_key(*key)).cloned().collect();
         let passthrough = own
             .passthrough
@@ -185,6 +285,8 @@ impl Restore {
             .map(|(key, bytes)| (key.clone(), hex(bytes)))
             .collect();
         Ok(Restore {
+            maps,
+            media_removed,
             passthrough_removed,
             passthrough,
             body: (!alike(&own.body, &read.body)?).then(|| pieces(&own.body, 0)).transpose()?,
@@ -207,6 +309,7 @@ impl Restore {
 
     /// Turns `doc`, as read from the file, back into the document the file was written from.
     pub(crate) fn apply(self, doc: &mut Document) -> Result<(), CoauthorError> {
+        renumber(doc, &self.maps);
         let read: Vec<Arc<Block>> = pool(doc).cloned().collect();
         let mut room = MAX_RESTORED_BLOCKS;
         let mut blocks = |pieces: Vec<Piece>| -> Result<Blocks, CoauthorError> {
@@ -280,10 +383,16 @@ impl Restore {
         for (key, text) in self.passthrough {
             doc.passthrough.insert(key, Arc::new(unhex(&text)?));
         }
-        for (key, sha256) in self.media {
-            let bytes = doc.media.values().find(|bytes| hash(bytes) == sha256).cloned();
-            let bytes = bytes.ok_or_else(|| CoauthorError::MissingMedia(key.clone()))?;
-            doc.media.insert(key, bytes);
+        if !self.media.is_empty() {
+            let by_hash: HashMap<String, Arc<Vec<u8>>> = doc.media.values().map(|bytes| (hash(bytes), bytes.clone())).collect();
+            for (key, sha256) in self.media {
+                let bytes = by_hash.get(&sha256).cloned().ok_or_else(|| CoauthorError::MissingMedia(key.clone()))?;
+                doc.media.insert(key, bytes);
+            }
+        }
+        // After the pictures above, which may take their bytes from these.
+        for key in &self.media_removed {
+            doc.media.remove(key);
         }
         Ok(())
     }

@@ -36,7 +36,7 @@ pub use error::{CoauthorError, HistoryError, WordLiveError};
 pub use fingerprint::{MediaHashes, fingerprint};
 pub use holds::{Holds, STALE_MS};
 pub use ids::{Container, DocIds};
-pub use notice::LiveNotice;
+pub use notice::{CheckpointFailure, LiveNotice};
 pub use save::{MediaSource, SaveStamp, TicketAnswer, WordCheckpoint, checkpoint_bytes, save_stamp};
 pub use session_data::{MAX_SESSION_DATA_BYTES, SessionData};
 

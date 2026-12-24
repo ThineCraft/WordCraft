@@ -5,7 +5,7 @@
 //! say) changes it. Regenerate it natively, then run the wasm test against it:
 //! `cargo test -p wordcraft-coauthor --test it write_checkpoint_digests -- --ignored`
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use collab_core::ids::Seq;
@@ -14,11 +14,13 @@ use protocol::live::LiveClientMsg;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use wordcraft_coauthor::{
-    IDLE_RELEASE_MS, MediaHashes, SaveStamp, SharedState, TicketAnswer, WordCheckpoint, checkpoint_bytes, fingerprint, save_stamp,
+    CheckpointFailure, IDLE_RELEASE_MS, LiveNotice, MediaHashes, SaveStamp, SharedState, TicketAnswer, WordCheckpoint, checkpoint_bytes, fingerprint,
+    save_stamp,
 };
 use wordcraft_doc::{Block, CharProps, Comment, Document, InlineObject, Paragraph, Part, PartKind, Revision, RevisionKind, para_block};
 
-use crate::support::{DeterministicServer, Ed, T0, agree, base, body, room_on, settle, text_of};
+use crate::support::{DeterministicServer, Ed, T0, agree, base, body, para, room_on, settle, text_of};
+use wordcraft_engine::{Selection, Session};
 
 /// A PNG's signature and a few more bytes: enough to be carried as a picture.
 const PICTURE: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR-a-small-picture";
@@ -189,8 +191,10 @@ fn agree_on_identity(veteran: &Ed, joiner: &Ed) {
     assert_eq!(v.doc.comments.values().map(|c| c.part).collect::<Vec<_>>(), j.doc.comments.values().map(|c| c.part).collect::<Vec<_>>());
     assert_eq!(v.doc.numbering.nums.iter().map(|n| n.id).collect::<Vec<_>>(), j.doc.numbering.nums.iter().map(|n| n.id).collect::<Vec<_>>());
     assert_eq!(v.doc.revisions, j.doc.revisions, "the tracked changes, in order");
-    let media = |d: &Document| d.media.keys().cloned().collect::<Vec<_>>();
-    assert_eq!(media(&v.doc), media(&j.doc), "media keys");
+    // A picture added live is beside the log: a veteran lists it as missing from the document,
+    // someone who loaded a checkpoint holds it.
+    let media = |s: &SharedState| s.doc.media.keys().chain(s.missing_media.keys()).cloned().collect::<BTreeSet<_>>();
+    assert_eq!(media(v), media(j), "media keys");
     assert_eq!(v.ids, j.ids, "block identities");
     assert_eq!(v.holds, j.holds);
     assert_eq!(print_of(&v.doc), print_of(&j.doc), "fingerprints");
@@ -410,5 +414,152 @@ fn a_live_picture_is_supplied_to_the_checkpoint_and_keeps_its_key() {
     assert_eq!(print_of(doc), cps[0].entered);
     let mut joiner = joiner;
     server.join_at(&mut joiner, at.0, 2_000);
+    agree_on_identity(&eds[0], &joiner);
     assert_same(&cps[0], &joiner.co.checkpoint(at).expect("the joiner writes it"));
+}
+
+/// The writer names pictures from every one it is given, so a picture nothing shows, or a key
+/// that cleans to another picture's name, must not move anyone's names or keys.
+#[test]
+fn a_cut_picture_and_a_key_that_cleans_to_another_leave_the_room_alike() {
+    const SECOND: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR-a-second-picture";
+    const CUT: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR-a-cut-picture";
+    let mut doc = base();
+    doc.media.insert("ab.png".to_owned(), Arc::new(PICTURE.to_vec()));
+    doc.media.insert("cut.png".to_owned(), Arc::new(CUT.to_vec()));
+    doc.body[1] = picture_para("beta paragraph", "ab.png");
+    doc.body[2] = picture_para("gamma paragraph", "cut.png");
+    let (mut server, mut eds) = room_on(&doc, &["Ana", "Ben"]);
+    // Ana cuts one picture and adds another whose key cleans to the name `ab.png`.
+    eds[0].s.doc.body[2] = para("gamma paragraph");
+    eds[0].s.doc.media.insert("a~b.png".to_owned(), Arc::new(SECOND.to_vec()));
+    eds[0].s.doc.body[3] = picture_para("delta paragraph", "a~b.png");
+    let ana = &mut eds[0];
+    let step = ana.co.sync_outside(&mut ana.s, 1_000).expect("a direct edit is shared");
+    server.share(&mut eds, 0, &step.send, T0, 1_000);
+    for ed in &mut eds {
+        ed.co.set_media_source(Box::new(BTreeMap::from([("a~b.png".to_owned(), Arc::new(SECOND.to_vec()))])));
+    }
+    let at = server.head();
+    assert!(eds[0].co.shared().media.contains_key("cut.png"), "the veteran still has the cut picture");
+    let cps = checkpoints(&eds, at);
+    assert_same(&cps[0], &cps[1]);
+    let mut joiner = Ed::from_checkpoint(&cps[0], "Cy");
+    server.join_at(&mut joiner, at.0, 2_000);
+    let keys = |ed: &Ed| ed.co.shared().media.keys().cloned().collect::<Vec<_>>();
+    assert_eq!(keys(&joiner), ["ab.png", "a~b.png"]);
+    assert_eq!(joiner.co.shared().media["a~b.png"].as_slice(), SECOND);
+    assert_eq!(joiner.co.shared().media["ab.png"].as_slice(), PICTURE);
+    assert_eq!(joiner.co.shared().body, eds[0].co.shared().body);
+    assert_same(&cps[0], &joiner.co.checkpoint(at).expect("the joiner writes it"));
+}
+
+/// Fifty comments, fifty footnotes and fifty tracked changes over three hundred long
+/// paragraphs, made by one person before the room opens.
+fn large_document() -> Document {
+    let mut d = Document::new();
+    d.body = (0..300).map(|i| para(&format!("Paragraph {i}. {}", "words that fill the line ".repeat(100)))).collect();
+    let mut s = Session::new(d);
+    let at = |s: &mut Session, i: usize| s.sel = Selection::caret(body(i, 12));
+    for i in 0..50 {
+        at(&mut s, i);
+        s.run("review.newComment", &json!({"text": format!("comment {i}")})).expect("a comment");
+        at(&mut s, 50 + i);
+        s.run("references.footnote", &json!({"text": format!("note {i}")})).expect("a note");
+    }
+    at(&mut s, 0);
+    s.run("review.trackChanges", &json!({})).expect("tracking on");
+    for i in 0..50 {
+        // Authors differ, so every change has its own record.
+        s.author = format!("Author {i}");
+        at(&mut s, 100 + i);
+        s.run("text.insert", &json!({"text": "new "})).expect("a tracked insert");
+    }
+    s.run("review.trackChanges", &json!({})).expect("tracking off");
+    assert_eq!((s.doc.comments.len(), s.doc.revisions.len()), (50, 50));
+    s.doc
+}
+
+#[test]
+fn renumbering_a_large_document_costs_maps_not_blocks() {
+    let (mut server, mut eds) = room_on(&large_document(), &["Ana", "Ben"]);
+    let first_comment = *eds[0].co.shared().comments.keys().next().expect("a comment");
+    run(&mut server, &mut eds, 0, body(0, 0), "review.deleteComment", json!({"id": first_comment}), 1_000);
+    run(&mut server, &mut eds, 1, body(100, 13), "review.accept", json!({}), 20_000);
+    let at = server.head();
+    let cps = checkpoints(&eds, at);
+    assert_same(&cps[0], &cps[1]);
+    assert!(cps[0].session_data.len() < 256 * 1024, "{} bytes of session data", cps[0].session_data.len());
+    let mut joiner = Ed::from_checkpoint(&cps[0], "Cy");
+    server.join_at(&mut joiner, at.0, 40_000);
+    agree_on_identity(&eds[0], &joiner);
+    assert_same(&cps[0], &joiner.co.checkpoint(at).expect("the joiner writes it"));
+}
+
+#[test]
+fn a_checkpoint_that_fails_tells_the_person_once() {
+    let hash: String = Sha256::digest(PICTURE).iter().map(|b| format!("{b:02x}")).collect();
+    let key = format!("sha256-{hash}");
+    let (mut server, mut eds) = room_on(&base(), &["Ana", "Ben"]);
+    eds[0].s.doc.media.insert(key.clone(), Arc::new(PICTURE.to_vec()));
+    eds[0].s.doc.body[1] = picture_para("beta paragraph", &key);
+    let ana = &mut eds[0];
+    let step = ana.co.sync_outside(&mut ana.s, 1_000).expect("a direct edit is shared");
+    server.share(&mut eds, 0, &step.send, T0, 1_000);
+    let at = server.head();
+    eds[1].notices();
+    assert!(eds[1].co.checkpoint(at).is_err());
+    assert!(eds[1].co.checkpoint(at).is_err());
+    assert_eq!(eds[1].notices(), [LiveNotice::CheckpointFailed { reason: CheckpointFailure::MissingPicture }]);
+    assert!(eds[1].co.checkpoint(at).is_err());
+    assert_eq!(eds[1].notices(), []);
+}
+
+/// Someone who loaded a checkpoint holds kept markup for blocks a veteran made live; later
+/// changes before such a block must not make the two write it differently.
+#[test]
+fn a_block_made_live_is_written_alike_after_changes_before_it() {
+    let (mut server, mut eds) = room_on(&base(), &["Ana", "Ben"]);
+    run(&mut server, &mut eds, 0, body(3, 2), "insert.shape", json!({"kind": "ellipse"}), 1_000);
+    run(&mut server, &mut eds, 0, body(3, 0), "review.newComment", json!({"text": "on the drawing"}), 20_000);
+    let at = server.head();
+    let first = checkpoints(&eds, at);
+    assert_same(&first[0], &first[1]);
+    let mut joiner = Ed::from_checkpoint(&first[0], "Cy");
+    server.join_at(&mut joiner, at.0, 40_000);
+    eds.push(joiner);
+
+    eds[0].s.doc.media.insert("early.png".to_owned(), Arc::new(PICTURE.to_vec()));
+    eds[0].s.doc.body[0] = picture_para("alpha paragraph", "early.png");
+    let ana = &mut eds[0];
+    let step = ana.co.sync_outside(&mut ana.s, 60_000).expect("a direct edit is shared");
+    server.share(&mut eds, 0, &step.send, T0 + 60_000, 60_000);
+    run(&mut server, &mut eds, 1, body(1, 0), "review.trackChanges", json!({}), 80_000);
+    run(&mut server, &mut eds, 1, body(1, 0), "text.insert", json!({"text": "tracked "}), 100_000);
+    run(&mut server, &mut eds, 1, body(2, 0), "review.newComment", json!({"text": "before the drawing"}), 120_000);
+    for ed in &mut eds {
+        ed.co.set_media_source(Box::new(BTreeMap::from([("early.png".to_owned(), Arc::new(PICTURE.to_vec()))])));
+    }
+    let shared = eds[0].co.shared();
+    assert_eq!(shared.comments.len(), 2, "comments");
+    assert!(!shared.revisions.is_empty(), "a tracked change");
+    assert!(shared.body[0].as_para().is_some_and(|p| !p.objects.is_empty()), "a picture");
+    assert!(
+        shared.body[3]
+            .as_para()
+            .is_some_and(|p| p.objects.iter().any(|o| !matches!(o, InlineObject::CommentStart { .. } | InlineObject::CommentEnd { .. }))),
+        "a drawing: {:?}",
+        shared.body[3].as_para().map(|p| &p.objects)
+    );
+    let cps = checkpoints(&eds, server.head());
+    assert_same(&cps[0], &cps[1]);
+    assert_same(&cps[0], &cps[2]);
+}
+
+#[test]
+fn session_data_with_restore_is_version_two() {
+    let (server, eds) = room_on(&base(), &["Ana"]);
+    let cp = eds[0].co.checkpoint(server.head()).expect("a checkpoint");
+    let value: serde_json::Value = serde_json::from_slice(&cp.session_data).expect("json");
+    assert_eq!(value["v"], 2);
 }

@@ -9,7 +9,8 @@ use crate::{CoauthorError, DocIds, Holds, SharedState};
 /// The largest session data a live room accepts (ShareCraft's `live_room.rs`).
 pub const MAX_SESSION_DATA_BYTES: usize = 8 << 20;
 
-const VERSION: u32 = 1;
+/// 2 added `restore`.
+const VERSION: u32 = 2;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionData {

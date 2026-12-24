@@ -2,6 +2,7 @@
 //! paragraphs and tables, apply character/paragraph formatting, copy a range to a fragment and
 //! paste a fragment.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -519,7 +520,8 @@ fn restyle_block(b: &mut Block, from: &str, to: &Option<String>, depth: usize) -
 
 /// New numbers for what a block refers to: live co-authoring tells apart numbers two people
 /// chose alike. A number a map does not list stays as it is.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Renumber {
     /// Keys of [`Document::media`].
     pub media: BTreeMap<String, String>,
@@ -560,6 +562,59 @@ pub fn renumber_block(block: &mut Block, map: &Renumber) {
         default_style: None,
     }
     .block(block);
+}
+
+/// The numbers and picture keys a block refers to, each kind in the order [`renumber_block`]
+/// meets them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BlockRefs {
+    pub media: Vec<String>,
+    pub nums: Vec<u32>,
+    pub notes: Vec<u32>,
+    pub parts: Vec<u32>,
+    pub comments: Vec<u32>,
+    pub revisions: Vec<u32>,
+}
+
+/// What `block` refers to, at any table depth.
+pub fn block_refs(block: &Block) -> BlockRefs {
+    let lists: [RefCell<Vec<u32>>; 5] = Default::default();
+    let [nums, notes, parts, comments, revisions] = &lists;
+    let seen = |list: &RefCell<Vec<u32>>, id: u32| {
+        list.borrow_mut().push(id);
+        id
+    };
+    let (media, styles) = (BTreeMap::new(), BTreeMap::new());
+    Relink {
+        media: &media,
+        num: &|id| seen(nums, id),
+        note: &|id| seen(notes, id),
+        comment: &|id| seen(comments, id),
+        story: &|id| Some(seen(parts, id)),
+        header: &|id| seen(parts, id),
+        perms: 0,
+        revision: &|r| Some(seen(revisions, r)),
+        styles: &styles,
+        default_style: None,
+    }
+    .block(&mut block.clone());
+    let mut media = Vec::new();
+    each_para(block, 0, &mut |p| p.objects.iter().for_each(|o| object_media(o, 0, &mut media)));
+    let [nums, notes, parts, comments, revisions] = lists.map(RefCell::into_inner);
+    BlockRefs { media, nums, notes, parts, comments, revisions }
+}
+
+/// The picture keys of an inline object and its group members.
+fn object_media(o: &InlineObject, depth: usize, out: &mut Vec<String>) {
+    match o {
+        InlineObject::Image { media, .. } => out.push(media.clone()),
+        InlineObject::Graphic { graphic, .. } => out.extend(graphic.items.iter().filter_map(|i| match i {
+            crate::graphic::GraphicItem::Image { media, .. } => Some(media.clone()),
+            _ => None,
+        })),
+        InlineObject::Group { children, .. } if depth < MAX_BOX_DEPTH => children.iter().for_each(|c| object_media(&c.obj, depth + 1, out)),
+        _ => {}
+    }
 }
 
 /// What [`Document::adopt_with`] and [`renumber_block`] rewrite in a block: media keys, lists,

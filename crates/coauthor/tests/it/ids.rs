@@ -168,13 +168,13 @@ fn session_data_refuses_unknown_fields_and_versions() {
         assert!(matches!(decode(&bad), Err(CoauthorError::Malformed(_))), "{place}");
     }
     let mut newer = good.clone();
-    newer["v"] = json!(2);
+    newer["v"] = json!(3);
     newer["extra"] = json!(1);
-    assert!(matches!(decode(&newer), Err(CoauthorError::UnsupportedVersion(2))));
+    assert!(matches!(decode(&newer), Err(CoauthorError::UnsupportedVersion(3))));
     let mut twice = good.clone();
     let held = twice.pointer_mut("/holds/held").unwrap().as_array_mut().unwrap();
     held.push(held[0].clone());
     assert!(decode(&twice).is_err());
-    let repeated = String::from_utf8(bytes).unwrap().replacen("\"v\":1", "\"v\":1,\"v\":1", 1);
+    let repeated = String::from_utf8(bytes).unwrap().replacen("\"v\":2", "\"v\":2,\"v\":2", 1);
     assert!(SessionData::decode(&doc, repeated.as_bytes()).is_err());
 }

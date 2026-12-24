@@ -63,13 +63,13 @@ pub(crate) struct Ed {
     pub(crate) client: Option<ClientId>,
     pub(crate) participant: u32,
     file: Vec<u8>,
-    /// The session data of the checkpoint ile holds; empty for a plain file.
+    /// The session data of the checkpoint `file` holds; empty for a plain file.
     session_data: Vec<u8>,
     /// The frames the editor sent on receiving entries.
     pub(crate) sent: Vec<String>,
 }
 
-/// The base of an editor opening ile, with session_data when it is a checkpoint.
+/// The base of an editor opening `file`, with `session_data` when it is a checkpoint.
 fn live_base<'a>(file: &'a [u8], session_data: &'a [u8]) -> LiveBase<'a> {
     if session_data.is_empty() {
         LiveBase::File { bytes: file }
@@ -195,7 +195,7 @@ impl DeterministicServer {
         self.accept(ed, json!({"is":"new"}), 0, 0, now, can_edit);
     }
 
-    /// ed, made with [Ed::from_checkpoint] of the state at t, joins and loads it.
+    /// `ed`, made with [`Ed::from_checkpoint`] of the state at `at`, joins and loads it.
     pub(crate) fn join_at(&mut self, ed: &mut Ed, at: u64, now: u64) {
         let client = join_client(&ed.co.tick(now));
         ed.client = Some(client);

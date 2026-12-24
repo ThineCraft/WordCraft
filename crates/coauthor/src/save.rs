@@ -1,7 +1,6 @@
 //! Writing a live checkpoint, the same bytes on every editor (D483): the save stamps come from
 //! the log, never from the clock or the person saving.
 
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -52,19 +51,27 @@ impl MediaSource for BTreeMap<String, Arc<Vec<u8>>> {
 /// The file of `doc` saved with `stamp`. Refused when a picture the document shows has no bytes,
 /// as the file would lose it.
 pub fn checkpoint_bytes(doc: &Document, stamp: &SaveStamp) -> Result<Vec<u8>, CoauthorError> {
-    write(&mut Cow::Borrowed(doc), stamp, None)
+    write(&shown_only(doc, None)?, stamp)
 }
 
-/// Puts the pictures `doc` shows but lacks into it from `source`, stamps it and writes it.
-fn write(doc: &mut Cow<'_, Document>, stamp: &SaveStamp, source: Option<&dyn MediaSource>) -> Result<Vec<u8>, CoauthorError> {
+/// `doc` with exactly the pictures it shows, those it lacks taken from `source`. The writer
+/// names pictures from all it is given, and only the shown ones are the same for everyone: a
+/// cut picture stays with whoever saw it cut, and one added live is not in their document.
+fn shown_only(doc: &Document, source: Option<&dyn MediaSource>) -> Result<Document, CoauthorError> {
+    let mut media = BTreeMap::new();
     for key in shown_media(doc) {
-        if doc.media.contains_key(&key) {
-            continue;
-        }
-        let bytes = source.and_then(|s| s.bytes(&key)).ok_or_else(|| CoauthorError::MissingMedia(key.clone()))?;
-        doc.to_mut().media.insert(key, bytes);
+        let bytes = doc.media.get(&key).cloned().or_else(|| source.and_then(|s| s.bytes(&key)));
+        let bytes = bytes.ok_or_else(|| CoauthorError::MissingMedia(key.clone()))?;
+        media.insert(key, bytes);
     }
-    let mut stamped = doc.as_ref().clone();
+    let mut out = doc.clone();
+    out.media = media;
+    Ok(out)
+}
+
+/// Stamps `doc` and writes it.
+fn write(doc: &Document, stamp: &SaveStamp) -> Result<Vec<u8>, CoauthorError> {
+    let mut stamped = doc.clone();
     stamped.core.modified.clone_from(&stamp.modified);
     stamped.core.last_modified_by.clone_from(&stamp.last_modified_by);
     stamped.core.revision = stamp.revision;
@@ -108,8 +115,8 @@ pub(crate) fn checkpoint_of(
     hashes: &MediaHashes,
     source: Option<&dyn MediaSource>,
 ) -> Result<WordCheckpoint, CoauthorError> {
-    let mut doc = Cow::Borrowed(&state.doc);
-    let bytes = write(&mut doc, &save_stamp(state, at), source)?;
+    let doc = shown_only(&state.doc, source)?;
+    let bytes = write(&doc, &save_stamp(state, at))?;
     let session_data = SessionData::of(state).encode_with(Restore::between(&doc, &bytes)?)?;
     let sha256 = Sha256::digest(&bytes).into();
     Ok(WordCheckpoint { bytes, session_data, sha256, entered: fingerprint(&doc, hashes) })

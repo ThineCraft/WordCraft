@@ -6,8 +6,8 @@
 //! [`WordCoauthor::show`], which puts the shared document with the draft on top into the session
 //! and keeps the caret in its block by identity (D485).
 
-use std::collections::{BTreeMap, VecDeque};
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use collab_core::ids::Seq;
 use collab_live::client::{AgreedSnapshot, Effect, Event, LiveClient, LiveConfig, LocalError, Mode, Phase, Stamp, Step};
@@ -23,8 +23,8 @@ use crate::editor::{CrashNote, LostText, WordLiveEditor};
 use crate::entry::{Entry, NumberingOp, map_revisions};
 use crate::save::checkpoint_of;
 use crate::{
-    BlockId, BlockOp, Change, CoauthorError, DocIds, HistoryError, Holds, LiveNotice, MediaHashes, MediaSource, Participant, STALE_MS, SessionData,
-    SharedState, TicketAnswer, WordCheckpoint, WordLiveError, build_entry, encode, find_changes, fingerprint, unshareable,
+    BlockId, BlockOp, Change, CheckpointFailure, CoauthorError, DocIds, HistoryError, Holds, LiveNotice, MediaHashes, MediaSource, Participant,
+    STALE_MS, SessionData, SharedState, TicketAnswer, WordCheckpoint, WordLiveError, build_entry, encode, find_changes, fingerprint, unshareable,
 };
 
 /// Typing is sent at most this often (D477).
@@ -127,6 +127,7 @@ pub struct WordCoauthor {
     /// Frames made outside a call that returns them (the first join).
     outbox: Vec<String>,
     notices: Vec<LiveNotice>,
+    checkpoint_failures: Mutex<CheckpointFailures>,
     /// What the session was last given: the shared document with the draft on top, and the
     /// identities it was shown with.
     shown: Document,
@@ -178,6 +179,7 @@ impl WordCoauthor {
             draft: Draft::default(),
             outbox,
             notices: Vec::new(),
+            checkpoint_failures: Mutex::default(),
             shown,
             shown_ids,
             behind: true,
@@ -352,7 +354,9 @@ impl WordCoauthor {
 
     /// Notices for the host to show, oldest first, each once.
     pub fn take_notices(&mut self) -> Vec<LiveNotice> {
-        std::mem::take(&mut self.notices)
+        let mut notices = std::mem::take(&mut self.notices);
+        notices.append(&mut self.checkpoint_failures().waiting);
+        notices
     }
 
     pub fn phase(&self) -> Phase {
@@ -399,11 +403,25 @@ impl WordCoauthor {
 
     /// The checkpoint at `at` of the agreed state, without anything shown that still waits.
     pub fn checkpoint(&self, at: Seq) -> Result<WordCheckpoint, WordLiveError> {
-        let state = match self.client.agreed_snapshot(&self.editor, at)? {
+        let snapshot = self.client.agreed_snapshot(&self.editor, at).inspect_err(|_| self.checkpoint_failed(CheckpointFailure::Other))?;
+        let state = match snapshot {
             AgreedSnapshot::Editor(editor) => editor.state(),
             AgreedSnapshot::Saved(state) => state,
         };
-        Ok(checkpoint_of(state, at, &self.hashes, self.media.as_deref())?)
+        let written = checkpoint_of(state, at, &self.hashes, self.media.as_deref());
+        Ok(written.inspect_err(|error| self.checkpoint_failed(failure(error)))?)
+    }
+
+    fn checkpoint_failures(&self) -> MutexGuard<'_, CheckpointFailures> {
+        self.checkpoint_failures.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Tells the person, once for each reason, that a checkpoint could not be written.
+    fn checkpoint_failed(&self, reason: CheckpointFailure) {
+        let mut failures = self.checkpoint_failures();
+        if failures.told.insert(reason) {
+            failures.waiting.push(LiveNotice::CheckpointFailed { reason });
+        }
     }
 
     /// Answers a checkpoint or verify ticket; `None` for any other event. What cannot be
@@ -879,8 +897,13 @@ impl WordCoauthor {
                     }
                 }
                 Event::ArchiveReturn { .. } => {
-                    self.archived =
-                        self.shown_copy().map_err(|error| log::warn!(target: "wordcraft_coauthor", "the old copy could not be kept: {error}")).ok();
+                    self.archived = self
+                        .shown_copy()
+                        .map_err(|error| {
+                            log::warn!(target: "wordcraft_coauthor", "the old copy could not be kept: {error}");
+                            self.checkpoint_failed(failure(&error));
+                        })
+                        .ok();
                     self.own.clear();
                     self.editor.forget_all_own();
                 }
@@ -971,6 +994,22 @@ impl WordCoauthor {
             });
         }
     }
+}
+
+fn failure(error: &CoauthorError) -> CheckpointFailure {
+    match error {
+        CoauthorError::OversizedSessionData { .. } | CoauthorError::OversizedPayload { .. } => CheckpointFailure::TooLarge,
+        CoauthorError::MissingMedia(_) => CheckpointFailure::MissingPicture,
+        _ => CheckpointFailure::Other,
+    }
+}
+
+/// The reasons the person has been told, and the notices not yet taken. Behind a lock, as
+/// [`WordCoauthor::checkpoint`] only borrows the editor.
+#[derive(Default)]
+struct CheckpointFailures {
+    told: BTreeSet<CheckpointFailure>,
+    waiting: Vec<LiveNotice>,
 }
 
 /// The paragraphs a draftable change replaces, with their new content.

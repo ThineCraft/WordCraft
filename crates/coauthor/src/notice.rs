@@ -51,6 +51,20 @@ pub enum LiveNotice {
     EngineMismatch,
     /// A picture's bytes could not be fetched.
     MediaFailed { sha256: String },
+    /// A checkpoint of the room could not be written here, so this editor keeps none. Told
+    /// once for each reason.
+    CheckpointFailed { reason: CheckpointFailure },
+}
+
+/// Why a checkpoint could not be written.
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckpointFailure {
+    /// The file or what goes beside it is over the room's limit.
+    TooLarge,
+    /// A picture the document shows has not arrived.
+    MissingPicture,
+    Other,
 }
 
 /// Debug shows the length of text, never the text, so a notice in a log names no content.
@@ -75,6 +89,7 @@ impl fmt::Debug for LiveNotice {
             Self::BuildRefused => f.write_str("BuildRefused"),
             Self::EngineMismatch => f.write_str("EngineMismatch"),
             Self::MediaFailed { sha256 } => f.debug_struct("MediaFailed").field("sha256", sha256).finish(),
+            Self::CheckpointFailed { reason } => f.debug_struct("CheckpointFailed").field("reason", reason).finish(),
         }
     }
 }
