@@ -71,7 +71,9 @@ pub(crate) struct Ed {
 
 /// The base of an editor opening `file`, with `session_data` when it is a checkpoint.
 fn live_base<'a>(file: &'a [u8], session_data: &'a [u8]) -> LiveBase<'a> {
-    if session_data.is_empty() {
+    if file.is_empty() {
+        LiveBase::Empty
+    } else if session_data.is_empty() {
         LiveBase::File { bytes: file }
     } else {
         LiveBase::Checkpoint { bytes: file, session_data, stamp: Stamp { at_ms: T0, seed: 0 }, compact: false }
@@ -81,6 +83,11 @@ fn live_base<'a>(file: &'a [u8], session_data: &'a [u8]) -> LiveBase<'a> {
 impl Ed {
     pub(crate) fn new(file: &[u8], name: &str) -> Ed {
         Ed::open(file, &[], name)
+    }
+
+    /// An editor the room gives the empty document as its base.
+    pub(crate) fn on_nothing(name: &str) -> Ed {
+        Ed::open(&[], &[], name)
     }
 
     /// An editor that will load checkpoint as its base.

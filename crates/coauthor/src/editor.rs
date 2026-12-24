@@ -7,9 +7,10 @@ use collab_core::ids::Seq;
 use collab_live::client::{Crash, Effect, EntryView, LiveEditor, Outcome};
 use sha2::{Digest, Sha256};
 use wordcraft_doc::edit::Renumber;
+use wordcraft_doc::{Block, PARA_WALK_DEPTH};
 
-use crate::entry::{Entry, Op};
-use crate::{Applying, BlockId, NoEffect, Participant, SharedState, apply, decode};
+use crate::entry::{BlocksEntry, Entry, Op, WireBlock};
+use crate::{Applying, BlockId, Container, DocIds, NoEffect, Participant, SharedState, apply, decode};
 
 /// Where the host keeps the crash note: called with the position of each received entry before
 /// it is applied, and with `None` once it is. It must survive the editor stopping.
@@ -27,9 +28,10 @@ pub struct LostText {
     /// Whether the entry was taking the block's hold (a race for a free paragraph), rather than
     /// changing one the person already held.
     pub took_hold: bool,
-    /// The entry was refused only because a list, comment or part it used was removed first,
-    /// and it changed no text: nothing typed was lost, only the change was not made.
+    /// The entry was refused only because a list, comment or part it used was removed first.
     pub removed_first: bool,
+    /// Whether the entry changed any text, so that some was lost with it.
+    pub typed: bool,
 }
 
 impl std::fmt::Debug for LostText {
@@ -40,6 +42,7 @@ impl std::fmt::Debug for LostText {
             .field("text_len", &self.text.len())
             .field("took_hold", &self.took_hold)
             .field("removed_first", &self.removed_first)
+            .field("typed", &self.typed)
             .finish()
     }
 }
@@ -66,11 +69,34 @@ pub struct WordLiveEditor {
     applied_since_restore: BTreeSet<u64>,
     /// What each expected entry's last application did, by local number.
     own: BTreeMap<u64, OwnResult>,
+    /// The base was the empty document.
+    empty_base: bool,
+    /// An entry named a block of the base that the empty document never had: the log was made
+    /// on another document. Nothing is applied from then on.
+    wrong_base: bool,
 }
 
 impl WordLiveEditor {
     pub fn new(state: SharedState) -> WordLiveEditor {
-        WordLiveEditor { state, crash_note: None, expected: Vec::new(), applied_since_restore: BTreeSet::new(), own: BTreeMap::new() }
+        WordLiveEditor {
+            state,
+            crash_note: None,
+            expected: Vec::new(),
+            applied_since_restore: BTreeSet::new(),
+            own: BTreeMap::new(),
+            empty_base: false,
+            wrong_base: false,
+        }
+    }
+
+    /// The state is the empty document, given as the base of a log: check that entries fit it.
+    pub(crate) fn on_empty_base(mut self, empty: bool) -> WordLiveEditor {
+        self.empty_base = empty;
+        self
+    }
+
+    pub(crate) fn wrong_base(&self) -> bool {
+        self.wrong_base
     }
 
     pub fn state(&self) -> &SharedState {
@@ -141,6 +167,11 @@ impl LiveEditor for WordLiveEditor {
     fn apply(&mut self, view: &EntryView<'_>) -> Result<Outcome, Crash> {
         let entry = decode(view.payload).map_err(|_| Crash)?;
         let applying = Applying { participant: view.participant.0, stamp_ms: view.stamp.map(|s| s.at_ms) };
+        self.wrong_base |= self.empty_base && names_unknown_base(&self.state.ids, &entry);
+        if self.wrong_base {
+            // Not a crash: that would have the room cancel a sound entry.
+            return Ok(Outcome { effect: Effect::NoEffect { reason: "the log was not made on this base".into() }, read_stamp: false });
+        }
         let numbers = match (&entry, view.own) {
             (Entry::Blocks(blocks), true) => Some(crate::renumber::settle_numbers(&self.state, blocks)),
             _ => None,
@@ -176,41 +207,120 @@ fn lost_text(state: &SharedState, entry: &Entry, no: &NoEffect) -> Option<LostTe
             .first()
             .copied()
             .or_else(|| first_named(&blocks.containers))
-            .or_else(|| blocks.parts_created.iter().flat_map(|p| &p.blocks).map(|(id, _)| *id).next())?,
+            .or_else(|| blocks.parts_created.iter().flat_map(|p| &p.blocks).map(|(id, _)| *id).next())
+            .or_else(|| {
+                blocks.containers.iter().flat_map(|c| &c.ops).find_map(|op| match op {
+                    Op::Insert { blocks, .. } => blocks.first().map(|(id, _)| *id),
+                    Op::Replace { .. } | Op::Remove { .. } => None,
+                })
+            })?,
     };
     let winner = match no {
         NoEffect::HeldByOther { holder, .. } => Some(*holder),
         _ => state.holds.holder(block),
     };
+    let mut lines = entry_lines(blocks);
+    let removed_first = matches!(no, NoEffect::Unnamed(_));
+    let typed = types_text(state, blocks);
+    // A change that only removes blocks leaves empty lines alone to copy.
+    if lines.iter().all(String::is_empty) {
+        lines.clear();
+    }
+    Some(LostText { block, winner, text: lines.join("\n"), took_hold: blocks.holds.contains(&block), removed_first, typed })
+}
+
+/// The lines of text `entry` sends: of the paragraphs it replaces or makes, in tables too, and
+/// of the parts it makes (a reply or a note carries its text there).
+pub(crate) fn entry_lines(entry: &BlocksEntry) -> Vec<String> {
     let mut lines = Vec::new();
-    for op in blocks.containers.iter().flat_map(|c| &c.ops) {
-        match op {
-            Op::Replace { block, .. } => lines.extend(block.block.as_para().map(|p| p.plain_text())),
-            Op::Insert { blocks, .. } => lines.extend(blocks.iter().filter_map(|(_, b)| b.block.as_para().map(|p| p.plain_text()))),
-            Op::Remove { .. } => {}
+    for block in sent_blocks(entry) {
+        block_lines(&block.block, &mut lines);
+    }
+    lines
+}
+
+fn sent_blocks(entry: &BlocksEntry) -> impl Iterator<Item = &WireBlock> {
+    let changed = entry.containers.iter().flat_map(|c| &c.ops).flat_map(|op| match op {
+        Op::Replace { block, .. } => vec![&**block],
+        Op::Insert { blocks, .. } => blocks.iter().map(|(_, b)| b).collect(),
+        Op::Remove { .. } => Vec::new(),
+    });
+    changed.chain(entry.parts_created.iter().flat_map(|p| p.blocks.iter().map(|(_, b)| b)))
+}
+
+/// The text of `block`: a paragraph's own line, or every non-empty line of a table's cells.
+pub(crate) fn block_lines(block: &Block, lines: &mut Vec<String>) {
+    match block {
+        Block::Para(p) => lines.push(p.plain_text()),
+        Block::Table(_) => cell_lines(block, 0, lines),
+    }
+}
+
+fn cell_lines(block: &Block, depth: usize, lines: &mut Vec<String>) {
+    match block {
+        Block::Para(p) => lines.extend(Some(p.plain_text()).filter(|line| !line.is_empty())),
+        Block::Table(table) if depth <= PARA_WALK_DEPTH => {
+            for cell in table.rows.iter().flat_map(|row| &row.cells) {
+                for block in &cell.blocks {
+                    cell_lines(block, depth + 1, lines);
+                }
+            }
         }
+        Block::Table(_) => {}
     }
-    // A reply or a note carries its text in the part it makes.
-    for part in &blocks.parts_created {
-        lines.extend(part.blocks.iter().filter_map(|(_, b)| b.block.as_para().map(|p| p.plain_text())));
-    }
-    let removed_first = matches!(no, NoEffect::Unnamed(_)) && !types_text(state, blocks);
-    Some(LostText { block, winner, text: lines.join("\n"), took_hold: blocks.holds.contains(&block), removed_first })
 }
 
 /// Whether `entry` changes any text: a paragraph it replaces reads otherwise than it does in
-/// `state`, or a paragraph it makes has text.
-fn types_text(state: &SharedState, entry: &crate::BlocksEntry) -> bool {
-    let has_text = |block: &wordcraft_doc::Block| block.as_para().is_some_and(|p| !p.plain_text().is_empty());
-    let made = entry.parts_created.iter().flat_map(|p| &p.blocks).any(|(_, b)| has_text(&b.block));
+/// `state`, a table it sends has a line the block it replaces had not, or a block it makes has
+/// text.
+fn types_text(state: &SharedState, entry: &BlocksEntry) -> bool {
+    let lines = |block: &Block| {
+        let mut lines = Vec::new();
+        block_lines(block, &mut lines);
+        lines
+    };
+    let has_text = |block: &WireBlock| lines(&block.block).iter().any(|line| !line.is_empty());
+    let made = entry.parts_created.iter().flat_map(|p| &p.blocks).any(|(_, b)| has_text(b));
     made || entry.containers.iter().flat_map(|c| &c.ops).any(|op| match op {
         Op::Replace { id, block, .. } => {
-            let now = crate::apply::block_at(&state.doc, &state.ids, *id).and_then(|b| b.as_para().map(|p| p.plain_text()));
-            block.block.as_para().map(|p| p.plain_text()) != now
+            let now = crate::apply::block_at(&state.doc, &state.ids, *id);
+            match (&block.block, now.map(|b| &**b)) {
+                (Block::Para(new), Some(Block::Para(old))) => new.plain_text() != old.plain_text(),
+                (new, now) => {
+                    let old = now.map(lines).unwrap_or_default();
+                    lines(new).iter().any(|line| !line.is_empty() && !old.contains(line))
+                }
+            }
         }
-        Op::Insert { blocks, .. } => blocks.iter().any(|(_, b)| has_text(&b.block)),
+        Op::Insert { blocks, .. } => blocks.iter().any(|(_, b)| has_text(b)),
         Op::Remove { .. } => false,
     })
+}
+
+/// Whether `entry` names a block or tracked change of the base file (participant 0) that was
+/// never given out in `ids`. Only numbering a base gives those out, so on the empty document
+/// one is proof that the log was made on another.
+fn names_unknown_base(ids: &DocIds, entry: &Entry) -> bool {
+    let unknown = |id: &BlockId| id.0 == 0 && ids.is_fresh(*id);
+    let blocks = match entry {
+        Entry::Hold { blocks } | Entry::Release { blocks } => return blocks.iter().any(unknown),
+        Entry::Keep => return false,
+        Entry::Blocks(blocks) => blocks,
+    };
+    // Tracked changes are numbered apart from blocks, and the empty document has none.
+    let revision = |id: &BlockId| id.0 == 0 && ids.revision_index(*id).is_none();
+    let in_ops = blocks.containers.iter().any(|c| {
+        matches!(c.container, Container::Cell { table, .. } if unknown(&table))
+            || c.first.as_ref().is_some_and(unknown)
+            || c.ops.iter().any(|op| match op {
+                Op::Replace { id, .. } | Op::Remove { id, .. } => unknown(id),
+                Op::Insert { after, .. } => after.as_ref().is_some_and(unknown),
+            })
+    });
+    in_ops
+        || blocks.holds.iter().any(unknown)
+        || sent_blocks(blocks).any(|b| b.nested.iter().any(|(id, _)| unknown(id)))
+        || blocks.rev_table.iter().chain(&blocks.revisions_removed).any(revision)
 }
 
 fn first_named(containers: &[crate::ContainerOps]) -> Option<BlockId> {

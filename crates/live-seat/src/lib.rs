@@ -891,6 +891,14 @@ impl LiveSeat {
     /// fetch, and notices for the page and the app.
     fn flush(&mut self, now_ms: u64, out: &mut Vec<LiveEditorMsg>) {
         let Some(coauthor) = self.coauthor.as_mut() else { return };
+        // The base given was not the one the log was made on: leave before anything more is
+        // shown as the shared document. The page knows it as a document that cannot be opened.
+        if coauthor.wrong_base() {
+            log::warn!("live: the base does not fit the log; left the room");
+            self.stop(now_ms, out);
+            out.push(LiveEditorMsg::Notice(json!({ "kind": "cannot_open" })));
+            return;
+        }
         out.extend(coauthor.tick(now_ms).into_iter().map(LiveEditorMsg::Send));
         for (sha256, mime, bytes) in coauthor.pending_uploads() {
             out.push(LiveEditorMsg::MediaPut { sha256, mime, bytes });
@@ -995,6 +1003,8 @@ fn shown_notice(notice: &LiveNotice, people: &[PagePerson]) -> ShownNotice {
         LiveNotice::UndoLeft { blocks, parts } => ShownNotice::UndoLeft { blocks: *blocks, parts: *parts },
         LiveNotice::UndoRefused { reason } => ShownNotice::UndoRefused { reason: reason.clone() },
         LiveNotice::RemovedFirst => ShownNotice::RemovedFirst,
+        LiveNotice::RemovedWithText { text } => ShownNotice::RemovedWithText { text: text.clone() },
+        LiveNotice::WrongBase => ShownNotice::WrongBase,
         LiveNotice::ChangeRefused { reason } => ShownNotice::ChangeRefused {
             reason: serde_json::to_value(reason).ok().and_then(|code| code.as_str().map(str::to_owned)).unwrap_or_default(),
         },

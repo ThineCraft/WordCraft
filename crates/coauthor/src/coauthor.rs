@@ -22,7 +22,7 @@ use crate::apply::{Applying, apply};
 use crate::build::Picture;
 use crate::build::{build_blocks, name_pictures};
 use crate::draft::{Draft, block_size};
-use crate::editor::{CrashNote, LostText, WordLiveEditor};
+use crate::editor::{CrashNote, LostText, WordLiveEditor, block_lines, entry_lines};
 use crate::entry::{Entry, NumberingOp, Op, map_revisions};
 use crate::fingerprint::shown_media;
 use crate::media::{recorded_hash, sha256_hex};
@@ -149,6 +149,8 @@ pub struct WordCoauthor {
     client: LiveClient<WordLiveEditor>,
     editor: WordLiveEditor,
     draft: Draft,
+    /// The person was told the base does not fit the log ([`Self::wrong_base`]).
+    wrong_base_told: bool,
     /// Frames made outside a call that returns them (the first join).
     outbox: Vec<String>,
     notices: Vec<LiveNotice>,
@@ -215,6 +217,7 @@ impl WordCoauthor {
     /// A live editor on `base`, with the join frame ready for the first [`Self::tick`].
     pub fn start(base: LiveBase<'_>, config: LiveConfig) -> Result<WordCoauthor, WordLiveError> {
         let state = base.state()?;
+        let editor = WordLiveEditor::new(state.clone()).on_empty_base(matches!(base, LiveBase::Empty));
         let build = if cfg!(target_arch = "wasm32") { LiveBuild::Browser } else { LiveBuild::Desktop };
         let mut client = LiveClient::new(config).with_live_capabilities(true, build);
         let outbox = client.connected(0);
@@ -222,7 +225,8 @@ impl WordCoauthor {
         let shown_ids = state.ids.clone();
         Ok(WordCoauthor {
             client,
-            editor: WordLiveEditor::new(state),
+            editor,
+            wrong_base_told: false,
             draft: Draft::default(),
             outbox,
             notices: Vec::new(),
@@ -286,9 +290,10 @@ impl WordCoauthor {
     /// Resets the editor to the base [`Event::LoadBase`] named; call [`Self::base_ready`] next.
     /// A base that cannot be opened leaves the current editor as it was.
     pub fn load_base(&mut self, base: LiveBase<'_>) -> Result<(), WordLiveError> {
-        let mut editor = WordLiveEditor::new(base.state()?);
+        let mut editor = WordLiveEditor::new(base.state()?).on_empty_base(matches!(base, LiveBase::Empty));
         editor.take_over(&mut self.editor);
         self.editor = editor;
+        self.wrong_base_told = false;
         self.projected = None;
         self.behind = true;
         // The history names blocks and versions of the state just left (D484).
@@ -396,6 +401,13 @@ impl WordCoauthor {
         step.send
     }
 
+    /// Whether the log turned out not to be made on the base given: an entry named a block of
+    /// the base file that the empty document never had. From then on nothing is applied, sent
+    /// or checkpointed, and the host should [`Self::leave`].
+    pub fn wrong_base(&self) -> bool {
+        self.editor.wrong_base()
+    }
+
     /// The person leaves: sends the draft, lets go of everything held, then the leave frame.
     pub fn leave(&mut self, now_ms: u64) -> Vec<String> {
         let mut step = Step { send: std::mem::take(&mut self.outbox), events: Vec::new() };
@@ -410,7 +422,7 @@ impl WordCoauthor {
             }
         }
         let held = self.my_holds();
-        if !held.is_empty() {
+        if !held.is_empty() && !self.wrong_base() {
             self.send_entry(&Entry::Release { blocks: held }, now_ms, &mut step);
         }
         step.send.extend(self.client.tick(now_ms));
@@ -590,6 +602,9 @@ impl WordCoauthor {
 
     /// The checkpoint at `at` of the agreed state, without anything shown that still waits.
     pub fn checkpoint(&self, at: Seq) -> Result<WordCheckpoint, WordLiveError> {
+        if self.wrong_base() {
+            return Err(CoauthorError::Malformed("the log was not made on this base".into()).into());
+        }
         let snapshot = self.client.agreed_snapshot(&self.editor, at).inspect_err(|_| self.checkpoint_failed(CheckpointFailure::Other))?;
         let state = match snapshot {
             AgreedSnapshot::Editor(editor) => editor.state(),
@@ -642,7 +657,9 @@ impl WordCoauthor {
             _ => return None,
         };
         // An archive ticket keeps the person's old copy, never the agreed state.
-        let checkpoint = if archive {
+        let checkpoint = if self.wrong_base() {
+            None
+        } else if archive {
             self.archived.clone()
         } else {
             self.checkpoint(at).map_err(|error| log::warn!(target: "wordcraft_coauthor", "no checkpoint at {}: {error}", at.0)).ok()
@@ -671,7 +688,7 @@ impl WordCoauthor {
     /// disagrees. A catch-up that passes over one in a single step does not report it.
     fn report_agreement(&self, before: Seq, step: &mut Step) {
         let at = self.client.agreed_seq();
-        if at == before || at.0 == 0 || !at.0.is_multiple_of(AGREEMENT_EVERY) || !self.client.can_edit() {
+        if at == before || at.0 == 0 || !at.0.is_multiple_of(AGREEMENT_EVERY) || !self.client.can_edit() || self.wrong_base() {
             return;
         }
         let Ok(snapshot) = self.client.agreed_snapshot(&self.editor, at) else { return };
@@ -740,7 +757,7 @@ impl WordCoauthor {
 
     fn history_steps(&mut self, redo: bool, count: u64, now_ms: u64, step: &mut Step) -> Result<(), WordLiveError> {
         let Some(me) = self.me() else { return Err(LocalError::NotLive.into()) };
-        if self.client.phase() != Phase::Live {
+        if self.client.phase() != Phase::Live || self.wrong_base() {
             return Err(LocalError::NotLive.into());
         }
         if !self.client.can_edit() {
@@ -884,6 +901,10 @@ impl WordCoauthor {
     ) -> Result<(), WordLiveError> {
         let started = web_time::Instant::now();
         self.author.clone_from(&session.author);
+        if self.wrong_base() {
+            self.put_back(session, before_doc, before_sel);
+            return Err(LocalError::NotLive.into());
+        }
         if unshareable(&self.shown, &session.doc) {
             self.put_back(session, before_doc, before_sel);
             let command = command.unwrap_or("edit").chars().take(MAX_NOTICE_COMMAND_CHARS).collect();
@@ -1046,7 +1067,8 @@ impl WordCoauthor {
     /// Sends the draft as one entry, unless it must wait for an own entry's numbers.
     fn flush(&mut self, now_ms: u64, step: &mut Step) {
         let waits = self.numbers_waiting() || !self.queue.is_empty();
-        if self.draft.is_empty() || waits || self.client.phase() != Phase::Live || !self.client.can_edit() {
+        let cannot = self.client.phase() != Phase::Live || !self.client.can_edit() || self.wrong_base();
+        if self.draft.is_empty() || waits || cannot {
             return;
         }
         let Some(me) = self.me() else { return };
@@ -1360,7 +1382,7 @@ impl WordCoauthor {
 
     /// The draft, releases and keeps that are due.
     fn housekeeping(&mut self, now_ms: u64, step: &mut Step) {
-        if self.client.phase() != Phase::Live || !self.client.can_edit() {
+        if self.client.phase() != Phase::Live || !self.client.can_edit() || self.wrong_base() {
             return;
         }
         self.drain(now_ms, step);
@@ -1406,8 +1428,8 @@ impl WordCoauthor {
         let mut lines = Vec::new();
         for op in change.containers.iter().flat_map(|c| &c.ops) {
             match op {
-                BlockOp::Replace { block, .. } => lines.extend(block.as_para().map(|p| p.plain_text())),
-                BlockOp::Insert { blocks, .. } => lines.extend(blocks.iter().filter_map(|b| b.as_para().map(|p| p.plain_text()))),
+                BlockOp::Replace { block, .. } => block_lines(block, &mut lines),
+                BlockOp::Insert { blocks, .. } => blocks.iter().for_each(|b| block_lines(b, &mut lines)),
                 BlockOp::Remove { .. } => {}
             }
         }
@@ -1448,6 +1470,13 @@ impl WordCoauthor {
             return;
         }
         self.behind = true;
+        if self.wrong_base() {
+            if !std::mem::replace(&mut self.wrong_base_told, true) {
+                log::warn!(target: "wordcraft_coauthor", "the log was not made on the base given");
+                self.notices.push(LiveNotice::WrongBase);
+            }
+            return;
+        }
         self.renumber_draft();
         self.rebuild_projected();
         let mut returned: Option<usize> = None;
@@ -1532,10 +1561,10 @@ impl WordCoauthor {
         }
         if failed
             && !sent.told
-            && let Some(LostText { block, winner, text, took_hold, removed_first }) = result.and_then(|r| r.lost)
+            && let Some(LostText { block, winner, text, took_hold, removed_first, typed }) = result.and_then(|r| r.lost)
         {
             if removed_first {
-                self.notices.push(LiveNotice::RemovedFirst);
+                self.notices.push(if typed { LiveNotice::RemovedWithText { text } } else { LiveNotice::RemovedFirst });
             } else {
                 self.lost.insert(block, Lost { winner, text, race: took_hold });
             }
@@ -1637,21 +1666,11 @@ fn names_picture(entry: &Entry, sha256: &str) -> bool {
         .any(|block| block_refs(block).media.iter().any(|key| recorded_hash(key) == Some(sha256)))
 }
 
-/// The text of the paragraphs an entry sends, for the person to copy back.
+/// The text an entry sends, for the person to copy back.
 fn entry_text(entry: &Entry) -> String {
     let Entry::Blocks(blocks) = entry else { return String::new() };
-    let lines: Vec<String> = blocks
-        .containers
-        .iter()
-        .flat_map(|c| &c.ops)
-        .flat_map(|op| match op {
-            Op::Replace { block, .. } => vec![&block.block],
-            Op::Insert { blocks, .. } => blocks.iter().map(|(_, b)| &b.block).collect(),
-            Op::Remove { .. } => Vec::new(),
-        })
-        .filter_map(|block| block.as_para().map(|p| p.plain_text()))
-        .filter(|line| !line.is_empty())
-        .collect();
+    let mut lines = entry_lines(blocks);
+    lines.retain(|line| !line.is_empty());
     lines.join("\n")
 }
 

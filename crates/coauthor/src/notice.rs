@@ -34,6 +34,11 @@ pub enum LiveNotice {
     /// The change was not made: a list, comment or part it used was removed by someone else
     /// first. No typed text was lost.
     RemovedFirst,
+    /// As [`Self::RemovedFirst`], for a change that carried text; `text` is it, to copy.
+    RemovedWithText { text: String },
+    /// The log was not made on the document this editor was given, so it cannot follow the
+    /// room: it applies no more, keeps no copy, and leaves.
+    WrongBase,
     /// The server refused the person's change.
     ChangeRefused { reason: RefusedReason },
     /// New changes wait: the unsaved log is at its limit.
@@ -86,6 +91,8 @@ impl fmt::Debug for LiveNotice {
             Self::TooLarge => f.write_str("TooLarge"),
             Self::TableHeld => f.write_str("TableHeld"),
             Self::RemovedFirst => f.write_str("RemovedFirst"),
+            Self::RemovedWithText { text } => f.debug_struct("RemovedWithText").field("text_len", &text.len()).finish(),
+            Self::WrongBase => f.write_str("WrongBase"),
             Self::Unshared { command } => f.debug_struct("Unshared").field("command", command).finish(),
             Self::UndoLeft { blocks, parts } => f.debug_struct("UndoLeft").field("blocks", blocks).field("parts", parts).finish(),
             Self::UndoRefused { reason } => f.debug_struct("UndoRefused").field("reason_len", &reason.len()).finish(),

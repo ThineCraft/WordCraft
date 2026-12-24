@@ -379,3 +379,17 @@ fn a_save_waits_for_the_page_picture_from_the_room() {
     let refused = app.run("file.save", json!({})).expect_err("the page picture has not arrived");
     assert!(refused.contains("picture"), "{refused}");
 }
+
+#[test]
+fn text_still_waiting_to_be_copied_is_not_dropped_when_more_arrives() {
+    let long = |mark: &str| format!("{mark}{}", "x".repeat(700 * 1024));
+    let mut h = window(Vec::new(), Vec::new());
+    say(&mut h, ShownNotice::NotKept { text: long("first ") });
+    say(&mut h, ShownNotice::NotKept { text: long("second ") });
+    h.get_by_role_and_label(Role::Button, "Copy my text").click();
+    for _ in 0..4 {
+        frame(&mut h);
+    }
+    let copied = ClipboardHandle::of(&h.ctx).read_text().ok().flatten().unwrap_or_default();
+    assert!(copied.contains("first ") && copied.contains("second "), "both are copied");
+}

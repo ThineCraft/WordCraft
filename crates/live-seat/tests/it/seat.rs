@@ -764,3 +764,23 @@ fn a_stopped_room_hands_its_last_notices_to_the_app() {
     assert!(app.live.is_none());
     assert!(app.waiting_live_notices().iter().any(unsent), "the app has the lost text: {}", app.waiting_live_notices().len());
 }
+
+#[test]
+fn an_empty_base_the_log_was_not_made_on_ends_live_editing_without_a_checkpoint() {
+    let typing = anns_typing(10);
+    let (mut bob, _) = opened(Arc::default(), 10);
+    awaiting_base(&mut bob, 3, None, 20);
+    let base = PageBase { revision: None, at: 0, bytes: Vec::new(), session_data: None, stamp: None };
+    bob.handle(LivePageMsg::Base(base), 22);
+    let out: Vec<_> = typing.into_iter().flat_map(|frame| bob.handle(LivePageMsg::Frame(frame), 30)).collect();
+    assert!(!bob.is_active(), "live editing is left");
+    assert!(sends(&out).iter().any(|frame| frame["type"] == "leave"), "{out:?}");
+    assert!(entries(&out).is_empty());
+    assert!(notices(&out).iter().any(|notice| notice["kind"] == "cannot_open"), "the page is told: {out:?}");
+    assert!(bob.take_shown().contains(&ShownNotice::WrongBase), "and the person");
+
+    let verify =
+        json!({"type":"checkpoint_ticket","ticket":"00000000-0000-0000-0000-0000000000a2","purpose":"verify","at":1,"base":null,"major":null});
+    let out = bob.handle(LivePageMsg::Frame(verify.to_string()), 40);
+    assert!(!out.iter().any(|message| matches!(message, LiveEditorMsg::Checkpoint { .. } | LiveEditorMsg::Hash { .. })), "{out:?}");
+}

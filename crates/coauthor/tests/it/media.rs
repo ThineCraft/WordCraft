@@ -455,3 +455,23 @@ fn content_type_of(file: &[u8], key: &str) -> Option<String> {
     })?;
     attribute(element, "ContentType")
 }
+
+/// Entries waiting behind a picture are offered back when they cannot be sent: also their text
+/// in a table, and in a part they made.
+#[test]
+fn an_unsent_table_and_footnote_are_offered_back() {
+    let (_server, mut eds) = room(&["Ana"]);
+    let _ = paste(&mut eds[0], 1, "beta paragraph", "image9.png", PNG, 1_000);
+    let mut table = wordcraft_doc::Table::new(1, 1, 300.0);
+    table.rows[0].cells[0].blocks = vec![para("words in a cell")];
+    eds[0].s.doc.body.insert(3, Arc::new(Block::Table(table)));
+    let e = &mut eds[0];
+    e.co.sync_outside(&mut e.s, 1_100).expect("the table waits behind the picture");
+    eds[0].caret(body(0, 0));
+    eds[0].submit("references.footnote", json!({"text": "words in a note"}), 1_200).expect("the footnote waits too");
+    eds[0].notices();
+    let _ = eds[0].co.leave(2_000);
+    let offered = not_kept(&eds[0].notices());
+    assert!(offered.contains("words in a cell"), "{offered}");
+    assert!(offered.contains("words in a note"), "{offered}");
+}

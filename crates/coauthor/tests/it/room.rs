@@ -7,7 +7,7 @@ use collab_live::client::LocalError;
 use protocol::live::{LiveClientMsg, MAX_PAYLOAD_BYTES};
 use serde_json::json;
 use wordcraft_coauthor::{BlockId, Container, Entry, IDLE_RELEASE_MS, LiveNotice, Op, STALE_MS, TYPING_SEND_MS, WordLiveError};
-use wordcraft_doc::{Block, Document, InlineObject};
+use wordcraft_doc::{Block, Document, InlineObject, Table};
 use wordcraft_engine::{Selection, Session};
 
 use crate::support::{
@@ -582,4 +582,109 @@ fn dropped_direct_edit_that_only_removed_text_tells_nothing_empty() {
     assert!(empty.is_empty(), "no notice without text to copy");
     settle(&mut server, &mut eds, T0 + 1_000, 1_000);
     agree(&eds);
+}
+
+#[test]
+fn a_log_that_was_not_made_on_the_empty_base_is_not_followed() {
+    let (mut server, mut eds) = room(&["Ana"]);
+    let typed = eds[0].type_at(body(1, 0), "Ana ", 100);
+    server.share(&mut eds, 0, &typed, T0, 110);
+    let mut late = Ed::on_nothing("Ben");
+    server.join(&mut late, 200);
+    assert!(late.notices().contains(&LiveNotice::WrongBase));
+    assert!(late.co.checkpoint(server.head()).is_err(), "no copy of the wrong document is written");
+    assert!(late.tick(60_000).iter().all(|frame| !frame.contains("\"type\":\"entry\"")), "nothing is said about it either");
+}
+
+#[test]
+fn a_log_made_on_the_empty_base_is_followed() {
+    let mut server = DeterministicServer::new();
+    let mut eds = vec![Ed::on_nothing("Ana")];
+    server.join(&mut eds[0], 10);
+    let mut frames = eds[0].type_at(body(0, 0), "first", 100);
+    frames.extend(eds[0].submit("text.newParagraph", json!({}), 200).expect("Enter"));
+    frames.extend(eds[0].type_on("second", 300));
+    frames.extend(eds[0].tick(2_000));
+    server.share(&mut eds, 0, &frames, T0, 2_100);
+    let mut late = Ed::on_nothing("Ben");
+    server.join(&mut late, 3_000);
+    assert!(late.notices().is_empty());
+    assert_eq!(late.text(1), "second");
+    assert!(late.co.checkpoint(server.head()).is_ok());
+}
+
+/// A two by two table with `text` in its first cell.
+fn table_with(cell: Arc<Block>) -> Arc<Block> {
+    let mut table = Table::new(2, 2, 300.0);
+    table.rows[0].cells[0].blocks = vec![cell];
+    Arc::new(Block::Table(table))
+}
+
+/// Puts `block` into the session as a paste does, at body position `at`, and shares it.
+fn paste_block(ed: &mut Ed, at: usize, block: Arc<Block>, now: u64) -> Vec<String> {
+    ed.s.doc.body.insert(at, block);
+    ed.co.sync_outside(&mut ed.s, now).expect("the paste is taken").send
+}
+
+/// Every text the person is offered to copy.
+fn offered(notices: &[LiveNotice]) -> String {
+    notices
+        .iter()
+        .filter_map(|n| match n {
+            LiveNotice::LostRace { text, .. } | LiveNotice::NotKept { text } | LiveNotice::RemovedWithText { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn a_pasted_table_that_loses_a_race_offers_its_cell_text() {
+    let (mut server, mut eds) = room(&["Ana", "Ben"]);
+    let ben = eds[1].type_at(body(1, 0), "Ben ", 100);
+    eds[0].s.doc.body.remove(1);
+    let ana = paste_block(&mut eds[0], 1, table_with(para("words in a cell")), 100);
+    server.share(&mut eds, 1, &ben, T0, 110);
+    server.share(&mut eds, 0, &ana, T0 + 10, 120);
+    let notices = eds[0].notices();
+    assert!(offered(&notices).contains("words in a cell"), "{notices:?}");
+}
+
+#[test]
+fn a_pasted_table_whose_list_was_removed_first_offers_its_text() {
+    let (mut server, mut eds) = room(&["Ana", "Ben"]);
+    eds[0].caret(body(1, 0));
+    let made = eds[0].submit("para.bullets", json!({}), 100).expect("the list is shared");
+    server.share(&mut eds, 0, &made, T0, 110);
+    let listed = eds[1].s.doc.body[1].clone();
+    eds[0].caret(body(0, 0));
+    let _ = eds[0].tick(200);
+    settle(&mut server, &mut eds, T0 + 200, 300);
+
+    let undone = eds[0].submit("edit.undo", json!({}), 400).expect("Ana's undo");
+    let pasted = paste_block(&mut eds[1], 4, table_with(listed), 400);
+    eds[1].notices();
+    server.share(&mut eds, 0, &undone, T0 + 400, 410);
+    server.share(&mut eds, 1, &pasted, T0 + 401, 420);
+    let notices = eds[1].notices();
+    assert!(!notices.contains(&LiveNotice::RemovedFirst), "text was lost, so it isn't said otherwise: {notices:?}");
+    assert!(notices.iter().any(|n| matches!(n, LiveNotice::RemovedWithText { text } if text.contains("beta paragraph"))), "{notices:?}");
+}
+#[test]
+fn leaving_on_a_wrong_base_sends_no_draft_and_offers_it() {
+    let (mut server, mut eds) = room(&["Ana"]);
+    let mut late = Ed::on_nothing("Ben");
+    server.join(&mut late, 20);
+    eds.push(late);
+    let first = eds[1].type_at(body(0, 0), "my ", 100);
+    server.share(&mut eds, 1, &first, T0, 110);
+    let _ = eds[1].type_on("words", 120);
+    let typed = eds[0].type_at(body(1, 0), "Ana ", 130);
+    server.share(&mut eds, 0, &typed, T0 + 10, 140);
+    assert!(eds[1].co.wrong_base());
+    eds[1].notices();
+    let frames = eds[1].co.leave(200);
+    assert!(entries(&frames).is_empty(), "nothing made on the wrong document reaches the room");
+    let notices = eds[1].notices();
+    assert!(offered(&notices).contains("my words"), "{notices:?}");
 }

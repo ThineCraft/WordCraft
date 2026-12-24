@@ -110,6 +110,12 @@ pub enum ShownNotice {
     },
     /// A list, comment or part the change used was removed first; no text was lost.
     RemovedFirst,
+    /// As [`Self::RemovedFirst`], for a change that carried text, offered to copy.
+    RemovedWithText {
+        text: String,
+    },
+    /// The document given to this editor was not the one being edited together; it left.
+    WrongBase,
     /// The server refused the change; `reason` is the room's code (`read_only`, `too_large`,
     /// `rate_limited`, …).
     ChangeRefused {
@@ -165,6 +171,8 @@ impl std::fmt::Debug for ShownNotice {
             Self::TooLarge => f.write_str("TooLarge"),
             Self::TableHeld => f.write_str("TableHeld"),
             Self::RemovedFirst => f.write_str("RemovedFirst"),
+            Self::RemovedWithText { text } => f.debug_struct("RemovedWithText").field("text_len", &text.len()).finish(),
+            Self::WrongBase => f.write_str("WrongBase"),
             Self::Resumed => f.write_str("Resumed"),
             Self::CannotOpen => f.write_str("CannotOpen"),
             Self::Incompatible => f.write_str("Incompatible"),
@@ -249,6 +257,10 @@ pub fn notice_text(notice: &ShownNotice) -> String {
         ShownNotice::RemovedFirst => {
             tl!("Your change wasn't made, because someone removed a list, comment or part it used. No text was lost.").to_string()
         }
+        ShownNotice::RemovedWithText { .. } => {
+            tl!("Your change wasn't made, because someone removed a list, comment or part it used. You can copy your text.").to_string()
+        }
+        ShownNotice::WrongBase => tl!("This document wasn't loaded correctly, so you have left the shared session. What you see may be incomplete: don't save it over the document. Reload the page to try again.").to_string(),
         ShownNotice::ChangeRefused { reason } => match reason.as_str() {
             "read_only" => tl!("You can only view this document, so your change wasn't kept."),
             "too_large" => tl!("That change is too large to share, so it wasn't kept. Try a smaller one."),
@@ -287,9 +299,6 @@ pub fn notice_text(notice: &ShownNotice) -> String {
 /// How long "Name is editing this paragraph" stays beside the caret after a refused edit.
 const HELD_TIP_SECONDS: f64 = 4.0;
 
-/// The most lost text the copy offer keeps.
-const MAX_LOST_BYTES: usize = 1 << 20;
-
 /// What the app is showing of the room's notices beyond the status line.
 #[derive(Default)]
 pub(crate) struct LiveUi {
@@ -307,15 +316,16 @@ impl LiveUi {
         self.held.as_ref().map(|(text, _)| text.as_str())
     }
 
-    /// Offers `lost` to copy. Text still waiting from before stays, ahead of it.
+    /// Offers `lost` to copy. Text still waiting from before stays, ahead of it: it is nowhere
+    /// else, so none of it is dropped.
     fn offer(&mut self, message: String, lost: &str) {
         let text = match self.lost.take() {
-            Some((_, mut earlier)) if earlier.len().saturating_add(lost.len()) < MAX_LOST_BYTES => {
+            Some((_, mut earlier)) => {
                 earlier.push('\n');
                 earlier.push_str(lost);
                 earlier
             }
-            _ => lost.to_string(),
+            None => lost.to_string(),
         };
         self.lost = Some((message, text));
     }
@@ -388,7 +398,9 @@ impl crate::WordApp {
             self.status_long(text.clone());
             match notice {
                 // The offer is its own live region.
-                ShownNotice::LostRace { text: lost, .. } | ShownNotice::NotKept { text: lost } if !lost.is_empty() => {
+                ShownNotice::LostRace { text: lost, .. } | ShownNotice::NotKept { text: lost } | ShownNotice::RemovedWithText { text: lost }
+                    if !lost.is_empty() =>
+                {
                     self.live_ui.offer(text, &lost);
                 }
                 ShownNotice::HeldBy { name } => {
