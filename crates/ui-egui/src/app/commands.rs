@@ -204,11 +204,26 @@ impl WordApp {
         panes::set_comment_draft(self, id, String::new());
     }
 
+    /// A Save's stamps (#262): on the session's document, or in a live room on a copy, which is
+    /// returned to be written instead (F17). Other commands stamp nothing.
+    fn stamp_for_save(&mut self, id: &str) -> Option<wordcraft_doc::Document> {
+        if !matches!(id, "file.save" | "file.saveAs") {
+            return None;
+        }
+        if self.live.is_some() {
+            return Some(live_save_copy(&self.session));
+        }
+        self.session.stamp_save();
+        None
+    }
+
     /// File › Export's `copy` (#6131) writes a copy and never the document's own file. A host
     /// page's Save writes the opened file under its own name and its flag can't say "copy", so a
     /// copy named like the opened file would overwrite it with unsaved text; and `password`
-    /// changes the document's own later saves. Both are refused before anything is written.
+    /// changes the document's own later saves. Both are refused before anything is written, as
+    /// is a password for a document edited together.
     fn copy_save(&self, id: &str, name: &str, params: &Value) -> Result<bool, String> {
+        refuse_live_password(self.live.is_some(), id, params)?;
         let as_copy = params.get("copy").and_then(Value::as_bool) == Some(true);
         if !as_copy {
             return Ok(false);
@@ -329,6 +344,8 @@ impl WordApp {
             // `copy` (File › Export, #6131) writes a copy: the document keeps its unsaved changes,
             // its name and its save stamps, as for a PDF.
             let as_copy = self.copy_save(id, &name, &params)?;
+            // In a live room the document is the room's: a save is a stamped copy of it (F17).
+            let live = self.live.is_some();
             // A save with a password encrypts this and later saves (`file.save`'s `password`).
             if matches!(id, "file.save" | "file.saveAs")
                 && let Some(pw) = params.get("password").filter(|v| !v.is_null())
@@ -357,14 +374,15 @@ impl WordApp {
             );
             // A save is a save, download or not: advance the revision and modified stamp (#262).
             // A copy carries fresh stamps too, but the document's own are put back after.
-            if matches!(id, "file.save" | "file.saveAs") {
-                self.session.stamp_save();
-            }
+            // In a live room the stamps go on a copy: the shared document never takes them, and
+            // the zoom stays the document's own, not this viewer's (P12).
+            let live_copy = self.stamp_for_save(id);
             // Word documents are encrypted with the document's password, if it has one.
             let password =
                 if matches!(id, "file.save" | "file.saveAs") { self.session.password.as_ref().map(wordcraft_engine::Password::as_str) } else { None };
             let opts = wordcraft_engine::cmd::file::export_options(&self.session, &params);
-            let bytes = match wordcraft_engine::io::save_bytes_with(&name, &self.session.doc, password, &opts) {
+            let doc = live_copy.as_ref().unwrap_or(&self.session.doc);
+            let bytes = match wordcraft_engine::io::save_bytes_with(&name, doc, password, &opts) {
                 Ok(bytes) => bytes,
                 Err(error) => {
                     (
@@ -380,11 +398,13 @@ impl WordApp {
             self.restore_copy_stamps(as_copy, &before_stamp);
             // An export is a copy, and so is a save in a format that doesn't keep everything (a
             // page image, plain text): the document itself still has unsaved changes.
-            let marked_saved = matches!(id, "file.save" | "file.saveAs") && !as_copy && keeps_everything(&name);
+            // A live room's document is kept by the room: a save there neither marks it saved nor
+            // stamped it.
+            let marked_saved = matches!(id, "file.save" | "file.saveAs") && !as_copy && !live && keeps_everything(&name);
             // The ticket's answer may be a failure: what the save stamped is put back then (`settle_saves`).
             // A copy already restored its stamps above, so settling it leaves the document's own stamps alone.
             let undo_stamp: Option<Box<dyn FnOnce(&mut wordcraft_engine::Session)>> =
-                (matches!(id, "file.save" | "file.saveAs") && !as_copy).then(|| {
+                (matches!(id, "file.save" | "file.saveAs") && !as_copy && !live).then(|| {
                     let dirty = dirty_before;
                     Box::new(move |session: &mut wordcraft_engine::Session| {
                         (
@@ -424,17 +444,23 @@ impl WordApp {
         let composing_before = !self.canvas.ime_preedit.is_empty();
         let old_path = self.session.path.clone();
         let stroke_history_keeps_view = self.stroke_history_keeps_view(id, &params);
-        let r = if self.ime_origin { self.session.run_ime(id, &params) } else { self.session.run(id, &params) };
-        // Only the engine's no-content result can fall back. Protection and insertion failures
-        // still report their own error, and the empty paste did not create an undo step.
-        if bitmap_if_empty
-            && matches!(&r, Err(wordcraft_engine::CmdError::ClipboardEmpty))
-            && let Some(clip) = system_clipboard::handle(self)
-            && let Some(png) = paste_picture::bitmap_png(&clip).inspect_err(|e| self.status(e.clone()))?
-        {
-            return paste_picture::insert_bitmap(self, &png);
-        }
-        let r = r.map_err(|e| e.to_string());
+        let r = match self.live.as_deref().filter(|_| crate::live::goes_to_room(&self.session, id)) {
+            // In a live room the change is shared, or refused with nothing changed (F18).
+            Some(link) => run_in_room(link, &mut self.session, id, &params),
+            None => {
+                let r = if self.ime_origin { self.session.run_ime(id, &params) } else { self.session.run(id, &params) };
+                // Only the engine's no-content result can fall back. Protection and insertion failures
+                // still report their own error, and the empty paste did not create an undo step.
+                if bitmap_if_empty
+                    && matches!(&r, Err(wordcraft_engine::CmdError::ClipboardEmpty))
+                    && let Some(clip) = system_clipboard::handle(self)
+                    && let Some(png) = paste_picture::bitmap_png(&clip).inspect_err(|e| self.status(e.clone()))?
+                {
+                    return paste_picture::insert_bitmap(self, &png);
+                }
+                r.map_err(|e| e.to_string())
+            }
+        };
         self.interrupt_ime_after_replacement(body_epoch, math_session, composing_before);
         // Copy and Cut put what they took on the system clipboard, whichever control ran them
         // (the ribbon, a context menu, the native menu, or the Cmd+C/X event). Only the key event
@@ -1306,6 +1332,40 @@ impl WordApp {
         let error = tl!("No document is open. Create a document or open one first.").to_string();
         self.status(error.clone());
         Some(error)
+    }
+}
+
+/// A document edited together stays without a password (the owner's ruling): a Save in a live
+/// room that sets one is refused.
+fn refuse_live_password(live: bool, id: &str, params: &Value) -> Result<(), String> {
+    let sets_password = matches!(id, "file.save" | "file.saveAs") && params.get("password").is_some_and(|v| !v.is_null());
+    if live && sets_password { Err(tl!("A document edited together can't be given a password.").to_string()) } else { Ok(()) }
+}
+
+/// The document a Save writes in a live room: a copy with the save's stamps (modified, created
+/// when unset, last modified by, revision), leaving the shared document and its zoom alone (F17).
+fn live_save_copy(session: &wordcraft_engine::Session) -> wordcraft_doc::Document {
+    let mut doc = session.doc.clone();
+    let core = &mut doc.core;
+    core.modified = wordcraft_engine::cmd::saved_iso();
+    if core.created.is_empty() {
+        core.created = core.modified.clone();
+    }
+    core.last_modified_by = session.author.clone();
+    core.revision = core.revision.saturating_add(1);
+    doc
+}
+
+/// Runs a document command in the live room: Undo and Redo are the person's own, any other
+/// change is shared. A tab that may only view changes nothing.
+fn run_in_room(link: &dyn crate::live::LiveLink, session: &mut wordcraft_engine::Session, id: &str, params: &Value) -> Result<Value, String> {
+    if !link.may_edit() {
+        return Err(tl!(crate::live::VIEW_ONLY).to_string());
+    }
+    match id {
+        "edit.undo" => link.undo(session).map(|()| Value::Null),
+        "edit.redo" => link.redo(session).map(|()| Value::Null),
+        _ => link.submit(session, id, params),
     }
 }
 

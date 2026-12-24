@@ -144,8 +144,9 @@ pub(crate) fn qat_enabled(ctx: &egui::Context, app: &WordApp, id: &str) -> bool 
         "edit.undo" | "edit.redo" if app.session.md_source.is_some() => {
             craft::ui::runtime::commands::resolve(ctx, craft::keymap::CommandRef::new(id)).enabled
         }
-        "edit.undo" => app.session.can_undo(),
-        "edit.redo" => app.session.can_redo(),
+        // In a live room Undo and Redo are the person's own history, never the session's.
+        "edit.undo" => app.live_history(false).unwrap_or_else(|| app.session.can_undo()),
+        "edit.redo" => app.live_history(true).unwrap_or_else(|| app.session.can_redo()),
         "file.save" => app.has_document(),
         _ => craft::ui::runtime::commands::resolve(ctx, craft::keymap::CommandRef::new(id)).enabled,
     }
@@ -153,6 +154,9 @@ pub(crate) fn qat_enabled(ctx: &egui::Context, app: &WordApp, id: &str) -> bool 
 
 /// The Undo list's rows, newest first: each step named as the Undo button's tooltip names it.
 pub(crate) fn undo_list_rows(app: &WordApp) -> Vec<String> {
+    if let Some(link) = app.live.as_deref() {
+        return link.undo_labels().into_iter().map(|l| tl!(&l).to_string()).collect();
+    }
     app.session.undo_history().into_iter().map(|l| tl!(l).to_string()).collect()
 }
 

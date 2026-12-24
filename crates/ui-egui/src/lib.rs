@@ -53,6 +53,7 @@ pub mod ink;
 pub mod keys;
 pub mod keytips;
 pub(crate) mod language_packs;
+pub mod live;
 mod local_time;
 pub mod md_source;
 pub mod mini_toolbar;
@@ -523,6 +524,9 @@ pub struct WordApp {
     /// and File pages). The host's own open ([`Services::host_open`], which replaces the document
     /// shown) and its commands ([`WordApp::execute`]) still work. Off unless the host sets it.
     pub files_locked: bool,
+    /// The live room this window edits the document in with others, while one is open ([`live`]):
+    /// document commands go through it instead of the session. Set by the host each frame.
+    pub live: Option<Box<dyn live::LiveLink>>,
     /// The document's fonts that aren't installed, for the status bar and the font box, and the
     /// layout they were read from.
     pub missing_fonts: crate::chrome::MissingFontsMemo,

@@ -169,6 +169,9 @@ pub struct WordCoauthor {
     history: PersonalHistory,
     /// The label of the action the draft's changes belong to.
     draft_label: Option<String>,
+    /// Pictures the person's sent entries named, whose bytes the host still has to upload:
+    /// (SHA-256 in hex, type, bytes).
+    uploads: Vec<(String, String, Arc<Vec<u8>>)>,
 }
 
 impl WordCoauthor {
@@ -205,6 +208,7 @@ impl WordCoauthor {
             archived: None,
             history: PersonalHistory::default(),
             draft_label: None,
+            uploads: Vec::new(),
         })
     }
 
@@ -405,6 +409,23 @@ impl WordCoauthor {
 
     pub fn holds(&self) -> &Holds {
         &self.editor.state().holds
+    }
+
+    /// The person's number in the room, once joined.
+    pub fn participant(&self) -> Option<Participant> {
+        self.me()
+    }
+
+    /// The pictures the person's sent entries named, for the host to upload beside the log,
+    /// each once: (SHA-256 in hex, type, bytes).
+    pub fn pending_uploads(&mut self) -> Vec<(String, String, Arc<Vec<u8>>)> {
+        std::mem::take(&mut self.uploads)
+    }
+
+    /// The bytes of the picture with this SHA-256 could not be fetched or kept: the person is
+    /// told.
+    pub fn media_failed(&mut self, sha256: &str) {
+        self.notices.push(LiveNotice::MediaFailed { sha256: sha256.to_owned() });
     }
 
     /// Takes back the person's newest own action (D484): an ordinary entry that puts back what
@@ -768,6 +789,13 @@ impl WordCoauthor {
             Ok(sent) => {
                 step.send.extend(sent.send);
                 self.history.record(action_from_applied(&label, &entry, &before_state, self.editor.state()));
+                // The entry names its new pictures by hash; their bytes travel beside the log.
+                for key in &change.media_added {
+                    if let Some(bytes) = session.doc.media.get(key) {
+                        let media = crate::build::media_ref(bytes);
+                        self.uploads.push((media.sha256, media.mime, bytes.clone()));
+                    }
+                }
             }
             Err(LocalError::TooLarge) => {
                 self.put_back(session, before_doc, before_sel);

@@ -323,7 +323,7 @@ fn doc_parts(before: &Document, after: &Document, change: &Change, entry: &mut B
     }
 }
 
-fn media_ref(bytes: &[u8]) -> MediaRef {
+pub(crate) fn media_ref(bytes: &[u8]) -> MediaRef {
     let sha256 = Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
     MediaRef { sha256, mime: sniff(bytes).to_owned(), size: bytes.len() as u64 }
 }

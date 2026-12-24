@@ -157,7 +157,9 @@ pub fn start() {
                         crate::host::Bridge::set_author(&mut app, &name);
                         author = crate::prefs::HostAuthor::new(&app.session.author, &own);
                     }
-                    Ok(Box::new(WebShell { app, sender, messages, settings, author, hosted }))
+                    // Inside a host page's frame, the page may open a live room for the document.
+                    let live = if hosted { crate::live::LiveHost::connect(ctx.clone()) } else { None };
+                    Ok(Box::new(WebShell { app, sender, messages, settings, author, hosted, live }))
                 }),
             )
             .await;
@@ -215,6 +217,8 @@ struct WebShell {
     /// A host page edits its document here: a dropped picture still inserts, any other dropped
     /// file is discarded, as it could open in the document's place.
     hosted: bool,
+    /// The host page's live room, when WordCraft runs in a same-origin frame.
+    live: Option<crate::live::LiveHost>,
 }
 
 impl eframe::App for WebShell {
@@ -225,6 +229,10 @@ impl eframe::App for WebShell {
         let msgs = std::mem::take(&mut *self.messages.borrow_mut());
         for msg in msgs {
             self.app.status(msg);
+        }
+        // The live room's waiting page messages, and the app's link while a session runs.
+        if let Some(live) = &self.live {
+            live.before_frame(&mut self.app.live);
         }
         self.app.logic(ctx);
         if let Some(author) = &self.author {

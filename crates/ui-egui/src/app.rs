@@ -140,6 +140,7 @@ impl WordApp {
             quit_recheck: false,
             autosave: true,
             files_locked: false,
+            live: None,
             zotero: zotero::ZoteroLink::default(),
             ctx: None,
             ime_origin: false,
@@ -427,6 +428,7 @@ impl WordApp {
         if let Some(wait) = self.session.recovery_wait() {
             ctx.request_repaint_after(wait);
         }
+        self.live_frame(ctx);
         self.report_dirty();
         self.save_prefs_step(ctx);
     }

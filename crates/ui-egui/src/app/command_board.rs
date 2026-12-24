@@ -37,6 +37,9 @@ fn gate(app: &WordApp, id: &str) -> (bool, Option<&'static str>) {
     if !app.has_document() && !super::commands::works_without_document(id) {
         return (false, None);
     }
+    if let Some(enabled) = live_history(app, id) {
+        return (enabled, None);
+    }
     match app.session.registry.get(id) {
         Some(_) => {
             let reason = app.session.why_disabled(id);
@@ -164,8 +167,21 @@ fn gate_registered(app: &WordApp, id: &str) -> (bool, Option<&'static str>) {
     if !app.has_document() && !super::commands::works_without_document(id) {
         return (false, None);
     }
+    if let Some(enabled) = live_history(app, id) {
+        return (enabled, None);
+    }
     let reason = app.session.why_disabled(id);
     (reason.is_none(), reason)
+}
+
+/// In a live room Undo and Redo act on the person's own history, never the session's: whether
+/// it has something for `id`; `None` for any other command or outside a room.
+fn live_history(app: &WordApp, id: &str) -> Option<bool> {
+    match id {
+        "edit.undo" | "edit.undoTo" => app.live_history(false),
+        "edit.redo" => app.live_history(true),
+        _ => None,
+    }
 }
 
 /// The framework edit commands the app's engine commands of the same id run through: the linked set owns their
