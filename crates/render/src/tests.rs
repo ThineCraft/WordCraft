@@ -2664,3 +2664,28 @@ fn a_picture_too_large_to_decode_says_so_in_its_box() {
     assert!(grid.iter().flatten().any(|p| *p == Some(false)), "a damaged picture keeps its grey placeholder");
     assert!(!grid.iter().flatten().any(|p| *p == Some(true)), "with no size message");
 }
+
+/// A picture named in the text whose bytes are not here (a live room still fetching it) is
+/// drawn as the grey box, in its place.
+#[test]
+fn a_picture_without_its_bytes_is_a_grey_box() {
+    let mut para = wordcraft_doc::Paragraph::with_text("", Default::default());
+    let picture = wordcraft_doc::InlineObject::Image {
+        media: "sha256-absent.png".to_owned(),
+        w: 40.0,
+        h: 30.0,
+        alt: String::new(),
+        float: Default::default(),
+        crop: [0.0; 4],
+        fx: Default::default(),
+        ole: None,
+    };
+    para.insert_object(0, picture, &Default::default()).unwrap();
+    let mut d = Document::new();
+    d.body = vec![wordcraft_doc::para_block(para)];
+    let l = layout(&d, &mut LayoutCache::new(), &LayoutOptions::default());
+    let img = render_page(&d, &l.pages[0], 1.0, &RenderOptions::default());
+    let grey = img.pixels.chunks(4).filter(|p| *p == [0xD0, 0xD0, 0xD0, 0xFF]).count();
+    // Most of the 40 by 30 point box.
+    assert!(grey > 40 * 30 / 2, "grey {grey}");
+}

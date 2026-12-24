@@ -367,3 +367,15 @@ fn debug_output_of_another_person_names_nobody() {
         assert!(!shown.contains(private), "{private} in {shown}");
     }
 }
+
+#[test]
+fn a_save_waits_for_the_page_picture_from_the_room() {
+    let files = Arc::new(ScriptedFiles::new().in_browser().saving_suggested());
+    let host = Host::builder(wordcraft_ui_egui::APP).files(files.clone()).build();
+    let mut app = app().with_host(Arc::new(host));
+    let media = format!("sha256-{}.png", "cd".repeat(32));
+    app.session.doc.settings.page_picture = Some(wordcraft_doc::PagePicture { media, fill_type: "tile".into(), title: String::new() });
+    join(&mut app, true);
+    let refused = app.run("file.save", json!({})).expect_err("the page picture has not arrived");
+    assert!(refused.contains("picture"), "{refused}");
+}

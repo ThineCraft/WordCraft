@@ -8853,6 +8853,7 @@ dependencies = [
  "chrono",
  "collab-core",
  "collab-live",
+ "craft-zip",
  "log",
  "protocol",
  "serde",

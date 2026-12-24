@@ -201,6 +201,7 @@ fn checkpoints_with_a_pasted_picture_are_identical() {
     assert_eq!(a.entered, b.entered);
     let read = wordcraft_docx::read(&a.bytes).expect("the checkpoint opens");
     assert_eq!(read.media.get(&key).map(|bytes| bytes.as_slice()), Some(PNG), "keys {:?}", read.media.keys().collect::<Vec<_>>());
+    assert_eq!(content_type_of(&a.bytes, &key).as_deref(), Some("image/png"));
     let mut joiner = Ed::from_checkpoint(&a, "Cy");
     server.join_at(&mut joiner, at, 4_000);
     let c = written(&mut joiner, at);
@@ -319,4 +320,138 @@ fn rewind_keeps_fetched_pictures() {
     assert_eq!(eds[1].s.doc.media.get(&key).map(|b| b.as_slice()), Some(PNG));
     assert!(eds[1].co.wanted_media().is_empty(), "not fetched again");
     assert_eq!(text_of(&eds[1].s.doc, 2), "Ben gamma paragraph");
+}
+
+/// The text of every "not kept" notice, joined.
+fn not_kept(notices: &[LiveNotice]) -> String {
+    notices.iter().filter_map(|n| if let LiveNotice::NotKept { text } = n { Some(text.as_str()) } else { None }).collect::<Vec<_>>().join("\n")
+}
+
+fn refuse_upload(ed: &mut Ed, now: u64) {
+    ed.co.pending_uploads();
+    ed.notices();
+    let _ = ed.co.media_stored(&sha(PNG), false, now).expect("answered");
+}
+
+/// The command takes the typed sentence out of the draft into an entry that shows the picture,
+/// so taking that entry back must offer the sentence.
+#[test]
+fn a_failed_upload_offers_the_text_a_command_took_from_the_draft() {
+    let (_server, mut eds) = room(&["Ana"]);
+    let _ = paste(&mut eds[0], 1, "beta paragraph", "image9.png", PNG, 1_000);
+    let _ = eds[0].type_at(body(1, 0), "typed sentence ", 1_100);
+    eds[0].submit("text.newParagraph", json!({}), 1_200).expect("Enter");
+    refuse_upload(&mut eds[0], 1_300);
+    let offered = not_kept(&eds[0].notices());
+    assert!(offered.contains("typed sentence"), "{offered}");
+}
+
+#[test]
+fn a_failed_upload_offers_the_text_pasted_with_the_picture() {
+    let (_server, mut eds) = room(&["Ana"]);
+    eds[0].s.doc.body.insert(2, para("second pasted line"));
+    let _ = paste(&mut eds[0], 1, "first pasted line", "image9.png", PNG, 1_000);
+    refuse_upload(&mut eds[0], 1_300);
+    let offered = not_kept(&eds[0].notices());
+    assert!(offered.contains("first pasted line") && offered.contains("second pasted line"), "{offered}");
+}
+
+/// An entry the editor cannot take when its turn comes: it and those behind it are given back
+/// as text, and Undo forgets them.
+#[test]
+fn a_waiting_entry_that_cannot_be_sent_offers_its_text() {
+    let (_server, mut eds) = room(&["Ana"]);
+    ed_paste_unsendable(&mut eds[0]);
+    eds[0].caret(body(2, 0));
+    eds[0].submit("text.insert", json!({"text": "later words "}), 1_100).expect("typing");
+    let _ = eds[0].tick(3_000);
+    eds[0].notices();
+    let frames = uploaded(&mut eds[0], 4_000);
+    assert_eq!(content_entries(&frames), 0);
+    let notices = eds[0].notices();
+    let offered = not_kept(&notices);
+    assert!(offered.contains("beta paragraph"), "the failed entry itself: {offered}");
+    assert!(!notices.contains(&LiveNotice::TooLarge), "it was not the size: {notices:?}");
+    assert!(eds[0].co.undo_labels().is_empty(), "{:?}", eds[0].co.undo_labels());
+    assert_eq!(content_entries(&eds[0].tick(5_000)), 0, "nothing still waits to go");
+}
+
+/// A picture of no finite width: the entry is built, but its payload cannot be read back.
+fn ed_paste_unsendable(ed: &mut Ed) {
+    ed.s.doc.media.insert("image9.png".to_owned(), Arc::new(PNG.to_vec()));
+    let mut block = (*picture_para("beta paragraph", "image9.png")).clone();
+    if let Block::Para(p) = &mut block
+        && let Some(InlineObject::Image { w, .. }) = p.objects.first_mut()
+    {
+        *w = f32::INFINITY;
+    }
+    ed.s.doc.body[1] = Arc::new(block);
+    let _ = ed.co.sync_outside(&mut ed.s, 1_000).expect("the paste is taken");
+}
+
+#[test]
+fn leaving_with_a_waiting_paste_forgets_it_for_undo() {
+    let (_server, mut eds) = room(&["Ana"]);
+    let _ = paste(&mut eds[0], 1, "beta paragraph", "image9.png", PNG, 1_000);
+    assert!(!eds[0].co.undo_labels().is_empty());
+    let _ = eds[0].co.leave(2_000);
+    assert!(eds[0].co.undo_labels().is_empty(), "{:?}", eds[0].co.undo_labels());
+}
+
+/// A picture of a type nothing knows is written as `.bin`, and the checkpoint still opens with it.
+#[test]
+fn a_checkpoint_with_a_picture_of_unknown_type_opens() {
+    const UNKNOWN: &[u8] = b"no picture format starts like this";
+    let (mut server, mut eds) = room(&["Ana"]);
+    let mut frames = paste(&mut eds[0], 1, "beta paragraph", "image9.dat", UNKNOWN, 1_000);
+    frames.extend(uploaded(&mut eds[0], 1_100));
+    server.share(&mut eds, 0, &frames, T0, 1_200);
+    let checkpoint = written(&mut eds[0], server.head().0);
+    let read = wordcraft_docx::read(&checkpoint.bytes).expect("the checkpoint opens");
+    let shown = keys(&read, 1);
+    assert_eq!(shown.len(), 1);
+    assert!(shown[0].ends_with(".bin"), "{shown:?}");
+    assert_eq!(read.media.get(&shown[0]).map(|b| b.as_slice()), Some(UNKNOWN));
+}
+
+/// Every type the room keeps reads back from a checkpoint under the key it went in by, so those
+/// who join from it name the picture as the others do.
+#[test]
+fn a_checkpoint_keeps_the_key_of_every_picture_type() {
+    const PICTURES: [(&[u8], &str); 9] = [
+        (PNG, "image/png"),
+        (b"\xff\xd8\xff\xe0 jpeg", "image/jpeg"),
+        (b"GIF89a gif", "image/gif"),
+        (b"BM bmp", "image/bmp"),
+        (b"II*\0 tiff", "image/tiff"),
+        (b"RIFF\x04\0\0\0WEBP webp", "image/webp"),
+        (b"\x01\0\0\0 emf", "image/x-emf"),
+        (b"\xd7\xcd\xc6\x9a wmf", "image/x-wmf"),
+        (b"<svg xmlns='http://www.w3.org/2000/svg'/>", "image/svg+xml"),
+    ];
+    for (bytes, mime) in PICTURES {
+        let (mut server, mut eds) = room(&["Ana"]);
+        let mut frames = paste(&mut eds[0], 1, "beta paragraph", "image9.dat", bytes, 1_000);
+        frames.extend(uploaded(&mut eds[0], 1_100));
+        server.share(&mut eds, 0, &frames, T0, 1_200);
+        let checkpoint = written(&mut eds[0], server.head().0);
+        let read = wordcraft_docx::read(&checkpoint.bytes).expect("the checkpoint opens");
+        let key = media_key(&sha(bytes), mime);
+        assert_eq!(keys(&read, 1), std::slice::from_ref(&key), "{mime}");
+        assert_eq!(content_type_of(&checkpoint.bytes, &key).as_deref(), Some(mime), "{mime}");
+    }
+}
+/// The type `[Content_Types].xml` gives the part for the picture `key`.
+fn content_type_of(file: &[u8], key: &str) -> Option<String> {
+    let limits = craft_zip::Limits { max_entries: 1_000, max_total_bytes: 16 << 20 };
+    let mut zip = craft_zip::Archive::open(file, limits).ok()?;
+    let part = zip.names().find(|name| name.ends_with(key))?.into_owned();
+    let types = String::from_utf8(zip.read("[Content_Types].xml", 1 << 20).ok()??).ok()?;
+    let attribute = |element: &str, name: &str| element.split_once(&format!("{name}=\""))?.1.split('"').next().map(str::to_owned);
+    let extension = part.rsplit_once('.')?.1;
+    let element = types.split('<').find(|e| {
+        attribute(e, "PartName").is_some_and(|p| p.trim_start_matches('/') == part)
+            || attribute(e, "Extension").is_some_and(|x| x.eq_ignore_ascii_case(extension))
+    })?;
+    attribute(element, "ContentType")
 }

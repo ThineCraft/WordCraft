@@ -1232,10 +1232,16 @@ impl WordCoauthor {
                 }
                 Err(error) => {
                     log::warn!(target: "wordcraft_coauthor", "a waiting entry could not be sent: {error}");
-                    self.history = waiting.history;
-                    self.notices.push(LiveNotice::TooLarge);
-                    self.behind = true;
+                    if matches!(error, LocalError::TooLarge) {
+                        self.notices.push(LiveNotice::TooLarge);
+                    }
+                    self.offer_text(&waiting.entry);
+                    // Those behind it were made on top of it. The history goes back to before
+                    // it, so Undo forgets what never reached the room.
                     self.abandon_queue();
+                    self.history = waiting.history;
+                    self.projected = None;
+                    self.behind = true;
                 }
             }
         }
@@ -1263,6 +1269,8 @@ impl WordCoauthor {
             if !waiting.needs.contains(sha256) && !names_picture(&waiting.entry, sha256) && apply(&mut state, &waiting.entry, applying).effect.is_ok()
             {
                 self.queue.push_back(waiting);
+            } else {
+                self.offer_text(&waiting.entry);
             }
         }
         self.drop_draft_with(|block| block_refs(block).media.iter().any(|key| recorded_hash(key) == Some(sha256)));
@@ -1281,13 +1289,18 @@ impl WordCoauthor {
         let unstored: BTreeSet<String> = self.uploading.keys().cloned().collect();
         self.drop_draft_with(|block| block_refs(block).media.iter().any(|key| recorded_hash(key).is_some_and(|h| unstored.contains(h))));
         for waiting in std::mem::take(&mut self.queue) {
-            let text = entry_text(&waiting.entry);
-            if !text.is_empty() {
-                self.notices.push(LiveNotice::NotKept { text });
-            }
+            self.offer_text(&waiting.entry);
         }
         self.projected = None;
         self.behind = true;
+    }
+
+    /// Gives the person the text of an entry that will not reach the room, to copy back.
+    fn offer_text(&mut self, entry: &Entry) {
+        let text = entry_text(entry);
+        if !text.is_empty() {
+            self.notices.push(LiveNotice::NotKept { text });
+        }
     }
 
     /// Drops the draft blocks `lost` picks, telling the person their text.
