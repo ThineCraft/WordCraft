@@ -1,0 +1,897 @@
+//! One person's WordCraft in a live room: their session's commands become `wordcraft/1` entries,
+//! the room's entries become their document, and the draft layer keeps typing cheap (D477).
+//!
+//! The session the person edits is the host's. After every call that may change the shared
+//! state ([`WordCoauthor::receive`], [`WordCoauthor::base_ready`]) the host calls
+//! [`WordCoauthor::show`], which puts the shared document with the draft on top into the session
+//! and keeps the caret in its block by identity (D485).
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
+
+use collab_live::client::{Effect, Event, LiveClient, LiveConfig, LocalError, Mode, Phase, Stamp, Step};
+use protocol::live::{MAX_PAYLOAD_BYTES, RefusedReason};
+use serde_json::Value;
+use wordcraft_doc::edit::Renumber;
+use wordcraft_doc::{Block, Document, Pos};
+use wordcraft_engine::{Selection, Session};
+
+use crate::draft::{Draft, block_size};
+use crate::editor::{CrashNote, LostText, WordLiveEditor, payload_key};
+use crate::entry::{Entry, NumberingOp, map_revisions};
+use crate::{
+    BlockId, BlockOp, Change, CoauthorError, DocIds, HistoryError, Holds, LiveNotice, Participant, STALE_MS, SessionData, SharedState, WordLiveError,
+    build_entry, encode, find_changes, unshareable,
+};
+
+/// Typing is sent at most this often (D477).
+pub const TYPING_SEND_MS: u64 = 500;
+/// A paragraph is let go this long after its holder's last edit in it (D475).
+pub const IDLE_RELEASE_MS: u64 = 10_000;
+/// While holding anything, the person says they are still there this often (D475).
+pub const KEEP_EVERY_MS: u64 = 10_000;
+
+/// The longest command id a notice repeats.
+const MAX_NOTICE_COMMAND_CHARS: usize = 64;
+
+/// The most a draft may grow to before an edit goes as an ordinary entry, which can then be
+/// refused whole as too large: half the entry limit, leaving room for JSON escaping.
+const MAX_DRAFT_BYTES: usize = MAX_PAYLOAD_BYTES / 2;
+
+/// Commands that are typing or deleting, whose single-paragraph changes may wait in the draft
+/// (F20). Any other command's change is sent at once.
+const TYPING: &[&str] = &[
+    "text.insert",
+    "text.backspace",
+    "text.delete",
+    "text.deleteWordBack",
+    "text.deleteWordForward",
+    "text.deleteSentenceBack",
+    "text.lineBreak",
+    "text.tab",
+    "text.nbsp",
+    "text.nbHyphen",
+    "text.optionalHyphen",
+    "text.emDash",
+    "text.ellipsis",
+    "text.copyright",
+    "text.registered",
+    "text.trademark",
+    "text.typeCode",
+];
+
+/// What a live editor starts from.
+pub enum LiveBase<'a> {
+    /// The empty document, for a log with no stored revision.
+    Empty,
+    /// The document's stored file, for the first live session: identities numbered afresh,
+    /// nothing held.
+    File { bytes: &'a [u8] },
+    /// A durable checkpoint with its session data. `stamp` and `compact` come from the room;
+    /// block identities are never reused, so there is nothing for `compact` to forget.
+    Checkpoint { bytes: &'a [u8], session_data: &'a [u8], stamp: Stamp, compact: bool },
+}
+
+impl LiveBase<'_> {
+    fn state(&self) -> Result<SharedState, CoauthorError> {
+        match self {
+            LiveBase::Empty => SharedState::from_base(Document::new()),
+            LiveBase::File { bytes } => SharedState::from_base(read(bytes)?),
+            LiveBase::Checkpoint { bytes, session_data, .. } => {
+                let doc = read(bytes)?;
+                let data = SessionData::decode(&doc, session_data)?;
+                Ok(SharedState {
+                    doc,
+                    ids: Arc::new(data.ids),
+                    holds: Arc::new(data.holds),
+                    last_author: data.last_author,
+                    last_stamp_ms: data.last_stamp_ms,
+                    missing_media: BTreeMap::new(),
+                })
+            }
+        }
+    }
+}
+
+fn read(bytes: &[u8]) -> Result<Document, CoauthorError> {
+    wordcraft_docx::read(bytes).map_err(|e| CoauthorError::Docx(e.to_string()))
+}
+
+/// An own entry the server has not put in order yet.
+struct OwnSent {
+    /// The SHA-256 of its payload, which [`WordLiveEditor`] keeps its results under; `None` for
+    /// a hold, release or keep, which has nothing to report.
+    key: Option<[u8; 32]>,
+    /// For an entry that made parts, comments or lists: the numbers they had when the draft was
+    /// last brought in line with them.
+    numbers: Option<Renumber>,
+    /// Its lost text was already told, when the draft built on it was dropped.
+    told: bool,
+}
+
+/// A notice about text the person lost in one block, waiting for the draft to be checked.
+struct Lost {
+    winner: Option<Participant>,
+    text: String,
+    race: bool,
+}
+
+/// One person's live editing of a WordCraft document.
+pub struct WordCoauthor {
+    client: LiveClient<WordLiveEditor>,
+    editor: WordLiveEditor,
+    draft: Draft,
+    /// Frames made outside a call that returns them (the first join).
+    outbox: Vec<String>,
+    notices: Vec<LiveNotice>,
+    /// What the session was last given: the shared document with the draft on top, and the
+    /// identities it was shown with.
+    shown: Document,
+    shown_ids: Arc<DocIds>,
+    /// The shared state changed since the session was last shown it.
+    behind: bool,
+    /// The paragraph the caret was in when last seen.
+    caret: Option<BlockId>,
+    /// When the person last changed each paragraph they hold.
+    last_edit: BTreeMap<BlockId, u64>,
+    /// When a hold, a hold-taking entry or a keep was last sent.
+    last_alive_ms: Option<u64>,
+    /// Own entries waiting for the server, oldest first, as the client queues them.
+    own: VecDeque<OwnSent>,
+    /// The highest log position applied, so an own entry met again in a catch-up settles nothing.
+    highest_applied: u64,
+    /// Text the person lost, by block, until the draft has been checked against the holds.
+    lost: BTreeMap<BlockId, Lost>,
+    /// Whether the person was told changes wait.
+    paused_told: bool,
+    /// The person's display name, carried by every content entry (D483).
+    author: String,
+}
+
+impl WordCoauthor {
+    /// A live editor on `base`, with the join frame ready for the first [`Self::tick`].
+    pub fn start(base: LiveBase<'_>, config: LiveConfig) -> Result<WordCoauthor, WordLiveError> {
+        let state = base.state()?;
+        let mut client = LiveClient::new(config);
+        let outbox = client.connected(0);
+        let shown = state.doc.clone();
+        let shown_ids = state.ids.clone();
+        Ok(WordCoauthor {
+            client,
+            editor: WordLiveEditor::new(state),
+            draft: Draft::default(),
+            outbox,
+            notices: Vec::new(),
+            shown,
+            shown_ids,
+            behind: true,
+            caret: None,
+            last_edit: BTreeMap::new(),
+            last_alive_ms: None,
+            own: VecDeque::new(),
+            highest_applied: 0,
+            lost: BTreeMap::new(),
+            paused_told: false,
+            author: String::new(),
+        })
+    }
+
+    /// A new connection is open: returns the join frame.
+    pub fn connected(&mut self, now_ms: u64) -> Vec<String> {
+        self.client.connected(now_ms)
+    }
+
+    /// The connection dropped. Typing goes on into the draft, which is sent once live again.
+    pub fn disconnected(&mut self, now_ms: u64) {
+        self.client.disconnected(now_ms);
+    }
+
+    /// Handles one frame from the room; call [`Self::show`] after it.
+    pub fn receive(&mut self, frame: &str, now_ms: u64) -> Result<Step, WordLiveError> {
+        let step = self.client.receive(&mut self.editor, frame, now_ms)?;
+        self.after_step(&step);
+        Ok(step)
+    }
+
+    /// Resets the editor to the base [`Event::LoadBase`] named; call [`Self::base_ready`] next.
+    /// A base that cannot be opened leaves the current editor as it was.
+    pub fn load_base(&mut self, base: LiveBase<'_>) -> Result<(), WordLiveError> {
+        let mut editor = WordLiveEditor::new(base.state()?);
+        editor.take_over(&mut self.editor);
+        self.editor = editor;
+        self.behind = true;
+        Ok(())
+    }
+
+    /// The base is loaded; call [`Self::show`] after it.
+    pub fn base_ready(&mut self, now_ms: u64) -> Result<Step, WordLiveError> {
+        let step = self.client.base_ready(&mut self.editor, now_ms)?;
+        self.after_step(&step);
+        Ok(step)
+    }
+
+    /// Runs a command on the person's session and shares what it changed.
+    ///
+    /// Returns the command's own result with the frames to send. A command that would change a
+    /// paragraph someone else holds, replace the document, or make an entry over the limit
+    /// changes nothing and is refused with a notice (P3, P13, P14).
+    pub fn submit(&mut self, session: &mut Session, id: &str, params: &Value, now_ms: u64) -> Result<(Value, Step), WordLiveError> {
+        if self.behind {
+            self.show(session);
+        }
+        match id {
+            "edit.undo" => return self.history_move(false, 1),
+            "edit.redo" => return self.history_move(true, 1),
+            "edit.undoTo" => {
+                let count = params.get("count").and_then(Value::as_u64).unwrap_or(1).max(1);
+                return self.history_move(false, count);
+            }
+            _ => {}
+        }
+        if replaces_document(id, params) || runs_history(session, id, params, 0) {
+            return Err(self.refuse(LiveNotice::Unshared { command: id.chars().take(MAX_NOTICE_COMMAND_CHARS).collect() }));
+        }
+        let mutates = session.registry.get(id).is_some_and(|spec| spec.mutates);
+        if mutates && self.client.phase() == Phase::Live && !self.client.can_edit() {
+            return Err(LocalError::ReadOnly.into());
+        }
+        let before_doc = session.doc.clone();
+        let before_sel = session.sel.clone();
+        let document = session.document_id();
+        let rev = session.rev();
+        let value = session.run(id, params)?;
+        if session.document_id() != document {
+            put_back_document(session, document);
+            self.put_back(session, before_doc, before_sel);
+            return Err(self.refuse(LiveNotice::Unshared { command: id.chars().take(MAX_NOTICE_COMMAND_CHARS).collect() }));
+        }
+        let mut step = Step::default();
+        if mutates || session.rev() != rev {
+            step = self.share(session, before_doc, before_sel, Some(id), now_ms)?;
+        } else {
+            self.note_caret(session);
+        }
+        self.housekeeping(now_ms, &mut step);
+        Ok((value, step))
+    }
+
+    /// Shares whatever changed the session's document outside [`Self::submit`] (drag and drop,
+    /// a direct edit), with the same checks (P4, F19). Call it once per frame.
+    ///
+    /// The session must show the latest shared state ([`Self::show`] after every receive): a
+    /// direct edit made on an older one cannot be placed and is dropped.
+    pub fn sync_outside(&mut self, session: &mut Session, now_ms: u64) -> Result<Step, WordLiveError> {
+        if self.behind {
+            self.show(session);
+            return Ok(Step::default());
+        }
+        let before_doc = self.shown.clone();
+        let before_sel = session.sel.clone();
+        let mut step = self.share(session, before_doc, before_sel, None, now_ms)?;
+        self.housekeeping(now_ms, &mut step);
+        Ok(step)
+    }
+
+    /// Puts the shared document, with the draft on top, into the session. The caret and the
+    /// selection's other end stay in their blocks by identity; the session's own undo history is
+    /// emptied, as it would take back other people's work (F8).
+    pub fn show(&mut self, session: &mut Session) {
+        let anchor = self.shown_ids.pos_to_block(&self.shown, &session.sel.anchor);
+        let focus = self.shown_ids.pos_to_block(&self.shown, &session.sel.focus);
+        self.reconcile_draft();
+        let doc = self.draft.overlay(self.editor.state());
+        let place = |at: Option<(BlockId, usize)>, old: &Pos, doc: &Document, ids: &DocIds| {
+            at.and_then(|(id, off)| ids.block_to_pos(doc, id, off)).unwrap_or_else(|| doc.clamp(old))
+        };
+        let ids = self.editor.state().ids.clone();
+        let sel = Selection { anchor: place(anchor, &session.sel.anchor, &doc, &ids), focus: place(focus, &session.sel.focus, &doc, &ids) };
+        self.set_shown(session, doc, ids, sel);
+    }
+
+    /// Time passed: sends the draft once it is [`TYPING_SEND_MS`] old, lets go of paragraphs the
+    /// caret left or that went [`IDLE_RELEASE_MS`] without an edit, and says the person is still
+    /// there every [`KEEP_EVERY_MS`] while they hold anything. Works without frames being drawn,
+    /// so a hidden tab still sends its typing.
+    pub fn tick(&mut self, now_ms: u64) -> Vec<String> {
+        let mut step = Step { send: std::mem::take(&mut self.outbox), events: Vec::new() };
+        self.housekeeping(now_ms, &mut step);
+        step.send.extend(self.client.tick(now_ms));
+        step.send
+    }
+
+    /// The person leaves: sends the draft, lets go of everything held, then the leave frame.
+    pub fn leave(&mut self, now_ms: u64) -> Vec<String> {
+        let mut step = Step { send: std::mem::take(&mut self.outbox), events: Vec::new() };
+        self.flush(now_ms, &mut step);
+        let held = self.my_holds();
+        if !held.is_empty() {
+            self.send_entry(&Entry::Release { blocks: held }, now_ms, &mut step);
+        }
+        step.send.extend(self.client.tick(now_ms));
+        step.send.extend(self.client.leave());
+        step.send
+    }
+
+    /// Notices for the host to show, oldest first, each once.
+    pub fn take_notices(&mut self) -> Vec<LiveNotice> {
+        std::mem::take(&mut self.notices)
+    }
+
+    pub fn phase(&self) -> Phase {
+        self.client.phase()
+    }
+
+    pub fn can_edit(&self) -> bool {
+        self.client.can_edit()
+    }
+
+    /// How many of the person's entries wait for the server.
+    pub fn waiting(&self) -> usize {
+        self.client.pending()
+    }
+
+    /// Who is editing a block, as the person's document shows it.
+    pub fn holder_of(&self, id: BlockId) -> Option<Participant> {
+        self.editor.state().holds.holder(id)
+    }
+
+    /// The identities of the shared document.
+    pub fn ids(&self) -> &DocIds {
+        &self.editor.state().ids
+    }
+
+    /// The shared document, without the draft.
+    pub fn shared(&self) -> &Document {
+        &self.editor.state().doc
+    }
+
+    /// The whole shared state: document, identities, holds and what goes beside them.
+    pub fn state(&self) -> &SharedState {
+        self.editor.state()
+    }
+
+    pub fn holds(&self) -> &Holds {
+        &self.editor.state().holds
+    }
+
+    /// Keeps the crash note where it survives the editor stopping.
+    pub fn set_crash_note(&mut self, note: CrashNote) {
+        self.editor.set_crash_note(note);
+    }
+
+    // ---------------------------------------------------------------------------------------
+
+    fn me(&self) -> Option<Participant> {
+        self.client.participant().map(|p| p.0)
+    }
+
+    fn my_holds(&self) -> Vec<BlockId> {
+        self.me().map(|me| self.editor.state().holds.held_by(me)).unwrap_or_default()
+    }
+
+    fn refuse(&mut self, notice: LiveNotice) -> WordLiveError {
+        self.notices.push(notice.clone());
+        WordLiveError::Refused(notice)
+    }
+
+    /// Personal Undo and Redo (D484) come with personal history; until something is recorded
+    /// there, there is nothing of the person's own to take back.
+    fn history_move(&mut self, redo: bool, count: u64) -> Result<(Value, Step), WordLiveError> {
+        let _ = count;
+        let error = if redo { HistoryError::NothingToRedo } else { HistoryError::NothingToUndo };
+        self.notices.push(LiveNotice::UndoRefused { reason: error.to_string() });
+        Err(error.into())
+    }
+
+    /// Who holds `id` other than the person, with a hold that is not stale by the log time the
+    /// person has seen (F21).
+    fn held_by_other(&self, id: BlockId) -> Option<Participant> {
+        let state = self.editor.state();
+        let holder = state.holds.holder(id)?;
+        if Some(holder) == self.me() {
+            return None;
+        }
+        let alive = state.holds.alive_ms.get(&holder)?;
+        (state.last_stamp_ms.saturating_sub(*alive) < STALE_MS).then_some(holder)
+    }
+
+    /// The session goes back to what it showed before the command.
+    fn put_back(&mut self, session: &mut Session, doc: Document, sel: Selection) {
+        session.doc = doc;
+        session.sel = sel;
+        session.reset_history();
+        session.touch();
+        self.note_caret(session);
+    }
+
+    /// Shares the difference between what the session was shown and what it holds now.
+    fn share(
+        &mut self,
+        session: &mut Session,
+        before_doc: Document,
+        before_sel: Selection,
+        command: Option<&str>,
+        now_ms: u64,
+    ) -> Result<Step, WordLiveError> {
+        let started = web_time::Instant::now();
+        let mut step = Step::default();
+        self.author.clone_from(&session.author);
+        if unshareable(&self.shown, &session.doc) {
+            self.put_back(session, before_doc, before_sel);
+            let command = command.unwrap_or("edit").chars().take(MAX_NOTICE_COMMAND_CHARS).collect();
+            return Err(self.refuse(LiveNotice::Unshared { command }));
+        }
+        let (change, _) = find_changes(&self.shown, &session.doc, &self.shown_ids);
+        if change.is_empty() {
+            self.shown = session.doc.clone();
+            session.reset_history();
+            self.note_caret(session);
+            return Ok(step);
+        }
+        if let Some(notice) = self.held_notice(&change) {
+            self.put_back(session, before_doc, before_sel);
+            return Err(self.refuse(notice));
+        }
+        if self.draftable(&change, command) {
+            for (id, block) in replaced_paragraphs(&change) {
+                self.draft.put(id, block, now_ms);
+                self.last_edit.insert(id, now_ms);
+            }
+            self.shown = session.doc.clone();
+            session.reset_history();
+            self.note_caret(session);
+            log::debug!(target: "wordcraft_coauthor", "keystroke kept in the draft in {:?}", started.elapsed());
+            return Ok(step);
+        }
+        let Some(me) = self.me() else {
+            self.put_back(session, before_doc, before_sel);
+            return Err(LocalError::NotLive.into());
+        };
+        if self.client.phase() != Phase::Live {
+            self.put_back(session, before_doc, before_sel);
+            return Err(LocalError::NotLive.into());
+        }
+        self.flush(now_ms, &mut step);
+        let shared_comments_before: Vec<u32> = self.editor.state().doc.comments.keys().copied().collect();
+        let built = {
+            let (client, state) = (&mut self.client, self.editor.state());
+            build_entry(state, &session.doc, &change, &session.author, me, &mut |count| client.new_ids(count))
+        };
+        let entry = match built {
+            Ok(entry) => entry,
+            Err(error) => {
+                self.put_back(session, before_doc, before_sel);
+                return Err(error.into());
+            }
+        };
+        let payload = match encode(&entry) {
+            Ok(payload) => payload,
+            Err(CoauthorError::OversizedPayload { .. }) => {
+                self.put_back(session, before_doc, before_sel);
+                return Err(self.refuse(LiveNotice::TooLarge));
+            }
+            Err(error) => {
+                self.put_back(session, before_doc, before_sel);
+                return Err(error.into());
+            }
+        };
+        let makes_numbers = makes_numbers(&entry, &shared_comments_before);
+        match self.local(&entry, payload, makes_numbers, now_ms) {
+            Ok(sent) => step.send.extend(sent.send),
+            Err(LocalError::TooLarge) => {
+                self.put_back(session, before_doc, before_sel);
+                return Err(self.refuse(LiveNotice::TooLarge));
+            }
+            Err(error) => {
+                self.put_back(session, before_doc, before_sel);
+                return Err(error.into());
+            }
+        }
+        // The entry carries the draft's content for every block it names.
+        let touched = change.touched();
+        for id in &touched {
+            self.draft.remove(*id);
+        }
+        for id in self.editor.state().holds.held_by(me) {
+            if touched.contains(&id) || !self.last_edit.contains_key(&id) {
+                self.last_edit.insert(id, now_ms);
+            }
+        }
+        // The applied entry has the command's own structure, so the selection stays as it is.
+        let doc = self.draft.overlay(self.editor.state());
+        let sel = Selection { anchor: doc.clamp(&session.sel.anchor), focus: doc.clamp(&session.sel.focus) };
+        let ids = self.editor.state().ids.clone();
+        self.set_shown(session, doc, ids, sel);
+        log::debug!(target: "wordcraft_coauthor", "change found and applied in {:?}", started.elapsed());
+        Ok(step)
+    }
+
+    /// The notice that refuses `change` when it touches what someone else holds.
+    fn held_notice(&self, change: &Change) -> Option<LiveNotice> {
+        if change.touches_table_structure() && change.enclosed.iter().any(|id| self.held_by_other(*id).is_some()) {
+            return Some(LiveNotice::TableHeld);
+        }
+        change.touched().into_iter().find_map(|id| self.held_by_other(id)).map(|holder| LiveNotice::HeldBy { holder })
+    }
+
+    /// Whether `change` may wait in the draft: typing or deleting that only replaces paragraphs
+    /// the person holds, with no tracked change, part, comment or document-level change (F20).
+    /// While an own entry that made numbers waits, any such change waits, so that it is built on
+    /// the numbers that entry ends with.
+    fn draftable(&self, change: &Change, command: Option<&str>) -> bool {
+        let Some(me) = self.me() else { return false };
+        let typing = command.is_some_and(|id| TYPING.contains(&id));
+        let numbers_waiting = self.numbers_waiting();
+        if !(typing || numbers_waiting) {
+            return false;
+        }
+        if change.revisions_changed
+            || !change.parts_created.is_empty()
+            || !change.parts_removed.is_empty()
+            || !change.parts_changed.is_empty()
+            || !change.comments_changed.is_empty()
+            || !change.comments_removed.is_empty()
+            || !change.doc_parts.is_empty()
+            || !change.media_added.is_empty()
+            || !change.enclosed.is_empty()
+        {
+            return false;
+        }
+        let ops: Vec<&BlockOp> = change.containers.iter().flat_map(|c| &c.ops).collect();
+        if ops.is_empty() || (typing && !numbers_waiting && ops.len() != 1) {
+            return false;
+        }
+        let mut size = self.draft.size();
+        for op in ops {
+            let BlockOp::Replace { id, block, table_structure: false } = op else { return false };
+            if block.as_para().is_none() || self.editor.state().holds.holder(*id) != Some(me) || has_revisions(block) {
+                return false;
+            }
+            size = size.saturating_add(block_size(block));
+        }
+        size <= MAX_DRAFT_BYTES
+    }
+
+    /// Whether an own entry that made parts, comments or lists still waits for the server.
+    fn numbers_waiting(&self) -> bool {
+        self.own.iter().any(|o| o.numbers.is_some())
+    }
+
+    /// Sends the draft as one entry, unless it must wait for an own entry's numbers.
+    fn flush(&mut self, now_ms: u64, step: &mut Step) {
+        if self.draft.is_empty() || self.numbers_waiting() || self.client.phase() != Phase::Live || !self.client.can_edit() {
+            return;
+        }
+        let Some(me) = self.me() else { return };
+        let doc = self.draft.overlay(self.editor.state());
+        let (change, _) = find_changes(&self.editor.state().doc, &doc, &self.editor.state().ids);
+        let built = {
+            let (client, state) = (&mut self.client, self.editor.state());
+            build_entry(state, &doc, &change, &self.author, me, &mut |count| client.new_ids(count))
+        };
+        let Ok(entry) = built else { return };
+        let Ok(payload) = encode(&entry) else { return };
+        if let Ok(sent) = self.local(&entry, payload, false, now_ms) {
+            step.send.extend(sent.send);
+            let last = self.draft.last_edit_ms();
+            for id in self.draft.ids().collect::<Vec<_>>() {
+                self.last_edit.insert(id, last);
+            }
+            self.draft.clear();
+        }
+    }
+
+    /// Hands an entry to the client, shown at once, and remembers it until it settles.
+    fn local(&mut self, entry: &Entry, payload: String, makes_numbers: bool, now_ms: u64) -> Result<Step, LocalError> {
+        let key = matches!(entry, Entry::Blocks(_)).then(|| payload_key(&payload));
+        let step = self.client.local(&mut self.editor, payload, Mode::ShowAtOnce, now_ms)?;
+        let numbers = if makes_numbers { key.and_then(|k| self.editor.own_result(&k)).map(|r| r.numbers.clone()) } else { None };
+        self.own.push_back(OwnSent { key, numbers, told: false });
+        let alive = match entry {
+            Entry::Hold { .. } | Entry::Keep => true,
+            Entry::Blocks(blocks) => !blocks.holds.is_empty(),
+            Entry::Release { .. } => false,
+        };
+        if alive {
+            self.last_alive_ms = Some(now_ms);
+        }
+        Ok(step)
+    }
+
+    /// Sends a hold, release or keep; failures (offline, read only) are left for the next tick.
+    fn send_entry(&mut self, entry: &Entry, now_ms: u64, step: &mut Step) -> bool {
+        let Ok(payload) = encode(entry) else { return false };
+        match self.local(entry, payload, false, now_ms) {
+            Ok(sent) => {
+                step.send.extend(sent.send);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// The draft, releases and keeps that are due.
+    fn housekeeping(&mut self, now_ms: u64, step: &mut Step) {
+        if self.client.phase() != Phase::Live || !self.client.can_edit() {
+            return;
+        }
+        let caret_left_draft = self.draft.ids().any(|id| Some(id) != self.caret);
+        if self.draft.due(now_ms, TYPING_SEND_MS) || caret_left_draft {
+            self.flush(now_ms, step);
+        }
+        let held = self.my_holds();
+        let mut release = Vec::new();
+        for id in &held {
+            let last = *self.last_edit.entry(*id).or_insert(now_ms);
+            let idle = now_ms.saturating_sub(last) >= IDLE_RELEASE_MS;
+            let left = self.caret.is_some() && self.caret != Some(*id);
+            // While an own entry's numbers may still change, the paragraphs that name them stay
+            // held, so typing there waits in the draft (D480).
+            if (idle || left) && !self.draft.contains(*id) && !self.numbers_waiting() {
+                release.push(*id);
+            }
+        }
+        if !release.is_empty() && self.send_entry(&Entry::Release { blocks: release.clone() }, now_ms, step) {
+            for id in &release {
+                self.last_edit.remove(id);
+            }
+        }
+        let still_held = held.len() > release.len();
+        if still_held && self.last_alive_ms.is_none_or(|at| now_ms.saturating_sub(at) >= KEEP_EVERY_MS) {
+            self.send_entry(&Entry::Keep, now_ms, step);
+        }
+        self.last_edit.retain(|id, _| held.contains(id));
+    }
+
+    /// Remembers the paragraph the caret is in; the session shows [`Self::shown`].
+    fn note_caret(&mut self, session: &Session) {
+        self.caret = self.shown_ids.pos_to_block(&self.shown, &session.sel.focus).map(|(id, _)| id);
+    }
+
+    fn set_shown(&mut self, session: &mut Session, doc: Document, ids: Arc<DocIds>, sel: Selection) {
+        session.doc = doc.clone();
+        session.sel = sel;
+        session.also_selected.clear();
+        session.reset_history();
+        session.touch();
+        self.shown = doc;
+        self.shown_ids = ids;
+        self.behind = false;
+        self.note_caret(session);
+    }
+
+    /// After the client handled a frame or a base: settles own entries, turns events into
+    /// notices, and checks the draft against what the person now holds.
+    fn after_step(&mut self, step: &Step) {
+        self.behind = true;
+        self.renumber_draft();
+        let mut returned: Option<usize> = None;
+        for event in &step.events {
+            match event {
+                Event::Applied { seq, own, effect } => {
+                    let new = seq.0 > self.highest_applied;
+                    self.highest_applied = self.highest_applied.max(seq.0);
+                    if *own && new {
+                        let failed = matches!(effect, Effect::NoEffect { .. });
+                        self.settle(failed);
+                        if failed && let Some(count) = returned.as_mut() {
+                            *count = count.saturating_add(1);
+                        }
+                    }
+                }
+                Event::Refused { reason, .. } => {
+                    self.settle(false);
+                    self.notices.push(LiveNotice::ChangeRefused { reason: *reason });
+                }
+                Event::DroppedPending { count } => {
+                    for _ in 0..*count {
+                        self.settle(false);
+                    }
+                    if *count > 0 {
+                        self.notices.push(LiveNotice::ChangeRefused { reason: RefusedReason::ReadOnly });
+                    }
+                }
+                Event::ArchiveReturn { .. } => {
+                    self.own.clear();
+                    self.editor.forget_all_own();
+                }
+                Event::Returned { .. } => returned = Some(0),
+                Event::AccessChanged { can_edit } => self.notices.push(LiveNotice::ReadOnly { read_only: !can_edit }),
+                Event::ChangesPaused { entries, bytes } => {
+                    if !std::mem::replace(&mut self.paused_told, true) {
+                        self.notices.push(LiveNotice::Paused { entries: *entries, bytes: *bytes });
+                    }
+                }
+                Event::ChangesResumed => {
+                    if std::mem::replace(&mut self.paused_told, false) {
+                        self.notices.push(LiveNotice::Resumed);
+                    }
+                }
+                Event::CannotOpen { .. } => self.notices.push(LiveNotice::CannotOpen),
+                Event::Incompatible { .. } => self.notices.push(LiveNotice::Incompatible),
+                Event::EngineMismatch { .. } => self.notices.push(LiveNotice::EngineMismatch),
+                Event::BuildRefused => self.notices.push(LiveNotice::BuildRefused),
+                _ => {}
+            }
+        }
+        if let Some(not_applied) = returned {
+            self.notices.push(LiveNotice::Returned { not_applied });
+        }
+        self.reconcile_draft();
+    }
+
+    /// The oldest own entry settled; one that had no effect gives back the text it carried.
+    fn settle(&mut self, failed: bool) {
+        let Some(sent) = self.own.pop_front() else { return };
+        let Some(key) = sent.key else { return };
+        let result = self.editor.forget_own(&key);
+        if failed
+            && !sent.told
+            && let Some(LostText { block, winner, text, took_hold }) = result.and_then(|r| r.lost)
+        {
+            self.lost.insert(block, Lost { winner, text, race: took_hold });
+        }
+    }
+
+    /// Brings draft blocks in line with the numbers waiting own entries now have (D480): an
+    /// entry made footnote 7, someone else's footnote 7 came first, so the draft's reference to
+    /// it becomes 8 as the entry's own did.
+    fn renumber_draft(&mut self) {
+        for sent in &mut self.own {
+            let (Some(key), Some(was)) = (sent.key, sent.numbers.as_mut()) else { continue };
+            let Some(now) = self.editor.own_result(&key).map(|r| r.numbers.clone()) else { continue };
+            if now != *was {
+                self.draft.renumber(&delta(was, &now));
+                *was = now;
+            }
+        }
+    }
+
+    /// Drops draft blocks the person no longer holds, and tells them what text they lost.
+    fn reconcile_draft(&mut self) {
+        let me = self.me();
+        let state = self.editor.state();
+        let gone: Vec<BlockId> =
+            self.draft.ids().filter(|id| me.is_none() || state.holds.holder(*id) != me || state.ids.locate(*id).is_none()).collect();
+        for id in gone {
+            let Some(block) = self.draft.remove(id) else { continue };
+            let text = block.as_para().map(|p| p.plain_text()).unwrap_or_default();
+            if let Some(lost) = self.lost.get_mut(&id) {
+                lost.text = text;
+                continue;
+            }
+            // An own entry still waiting may already have had no effect on this block: a lost
+            // race or a stale hold is final without the stamp, so it is told now, once.
+            let mut lost = Lost { winner: self.editor.state().holds.holder(id), text, race: false };
+            for sent in self.own.iter_mut().filter(|sent| !sent.told) {
+                let Some(failed) = sent.key.and_then(|key| self.editor.own_result(&key)).and_then(|r| r.lost.as_ref()) else { continue };
+                if failed.block == id {
+                    lost.race = failed.took_hold;
+                    lost.winner = failed.winner.or(lost.winner);
+                    sent.told = true;
+                    break;
+                }
+            }
+            self.lost.insert(id, lost);
+        }
+        for (_, lost) in std::mem::take(&mut self.lost) {
+            self.notices.push(if lost.race {
+                LiveNotice::LostRace { winner: lost.winner, text: lost.text }
+            } else {
+                LiveNotice::NotKept { text: lost.text }
+            });
+        }
+    }
+}
+
+/// The paragraphs a draftable change replaces, with their new content.
+fn replaced_paragraphs(change: &Change) -> Vec<(BlockId, Arc<Block>)> {
+    change
+        .containers
+        .iter()
+        .flat_map(|c| &c.ops)
+        .filter_map(|op| match op {
+            BlockOp::Replace { id, block, .. } => Some((*id, block.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether a block names any tracked change: a draft never holds one, as a remote accept would
+/// renumber it under the draft (F20).
+fn has_revisions(block: &Block) -> bool {
+    let mut found = false;
+    let _ = map_revisions(block, &mut |n| {
+        found = true;
+        Some(n)
+    });
+    found
+}
+
+/// Whether an entry makes numbers another person's entry may take first (D480).
+fn makes_numbers(entry: &Entry, comments_before: &[u32]) -> bool {
+    let Entry::Blocks(blocks) = entry else { return false };
+    !blocks.parts_created.is_empty()
+        || blocks.numbering.iter().any(|op| matches!(op, NumberingOp::AddNum(_) | NumberingOp::AddAbstract(_)))
+        || blocks.comments.iter().any(|(id, _)| !comments_before.contains(id))
+}
+
+/// The map from the numbers `was` gave to the ones `now` gives.
+fn delta(was: &Renumber, now: &Renumber) -> Renumber {
+    fn field(was: &BTreeMap<u32, u32>, now: &BTreeMap<u32, u32>) -> BTreeMap<u32, u32> {
+        was.keys()
+            .chain(now.keys())
+            .filter_map(|chosen| {
+                let (from, to) = (*was.get(chosen).unwrap_or(chosen), *now.get(chosen).unwrap_or(chosen));
+                (from != to).then_some((from, to))
+            })
+            .collect()
+    }
+    Renumber {
+        nums: field(&was.nums, &now.nums),
+        abstracts: field(&was.abstracts, &now.abstracts),
+        notes: field(&was.notes, &now.notes),
+        parts: field(&was.parts, &now.parts),
+        comments: field(&was.comments, &now.comments),
+        ..Renumber::default()
+    }
+}
+
+/// Commands that replace the document or open another beside it: refused in every live room
+/// before they run (P14, F7). The list follows ui-egui's `swaps_document` and
+/// `merge_opens_document`, which this crate cannot depend on.
+fn replaces_document(id: &str, params: &Value) -> bool {
+    let has = |key: &str| params.get(key).is_some_and(|v| !v.is_null());
+    match id {
+        "file.new"
+        | "file.newFromTemplate"
+        | "file.open"
+        | "file.close"
+        | "file.closeDocument"
+        | "file.recover"
+        | "ui.openFileDialog"
+        | "ui.saveAsTemplate"
+        | "ui.quit"
+        | "review.compare"
+        | "review.combine"
+        | "insert.textFromFile"
+        | "mailings.labels"
+        | "mailings.printDocuments" => true,
+        "mailings.finish" => !has("path"),
+        "mailings.envelopes" => {
+            params.get("add").and_then(Value::as_bool) != Some(true) && params.as_object().is_some_and(|fields| !fields.is_empty())
+        }
+        _ => false,
+    }
+}
+
+/// Whether running `id` would run the session's own Undo or Redo, which swap in whole earlier
+/// documents and so would take back other people's work (F8): a macro or Repeat that holds one.
+fn runs_history(session: &Session, id: &str, params: &Value, depth: usize) -> bool {
+    const DEEPEST: usize = 8;
+    if depth > DEEPEST {
+        return true;
+    }
+    match id {
+        "edit.undo" | "edit.undoTo" | "edit.redo" => true,
+        "edit.repeat" => session.last_command.as_ref().is_some_and(|(id, params)| runs_history(session, id, params, depth + 1)),
+        "tools.macros" => params
+            .get("run")
+            .and_then(Value::as_str)
+            .and_then(|name| session.macros.get(name))
+            .is_some_and(|steps| steps.iter().any(|(id, params)| runs_history(session, id, params, depth + 1))),
+        _ => false,
+    }
+}
+
+/// The backstop for a command that switched the session to another document: go back to the
+/// one shown and close what was opened.
+fn put_back_document(session: &mut Session, document: u64) {
+    let opened = session.document_id();
+    if session.is_open(document) {
+        let _ = session.switch_document(document);
+    }
+    if opened != document && session.is_open(opened) {
+        let _ = session.close_document(opened);
+    }
+}

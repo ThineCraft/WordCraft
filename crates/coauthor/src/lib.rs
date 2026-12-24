@@ -5,27 +5,34 @@
 
 mod apply;
 mod build;
+mod coauthor;
 mod diff;
+mod draft;
+mod editor;
 mod entry;
 mod error;
 mod holds;
 mod ids;
+mod notice;
 mod renumber;
 mod session_data;
 
 pub use apply::{Applied, Applying, NoEffect, SharedState, apply};
 pub use build::build_entry;
+pub use coauthor::{IDLE_RELEASE_MS, KEEP_EVERY_MS, LiveBase, TYPING_SEND_MS, WordCoauthor};
 /// The lasting identity of a block, or of a tracked-change record: (participant, counter).
 /// Participant 0 is what the base file held.
 pub use collab_live::ids::LiveId as BlockId;
 pub use diff::{BlockOp, Change, ContainerChange, DiffStats, DocPartKind, find_changes, unshareable};
+pub use editor::{CrashNote, LostText, WordLiveEditor};
 pub use entry::{
     BlocksEntry, ChangedPart, ContainerOps, DocPart, ENTRY_VERSION, Entry, MediaRef, NewPart, NumberingOp, Op, StyleOp, WORDCRAFT_LIVE_FORMAT,
     WireBlock, decode, encode,
 };
-pub use error::CoauthorError;
+pub use error::{CoauthorError, HistoryError, WordLiveError};
 pub use holds::{Holds, STALE_MS};
 pub use ids::{Container, DocIds};
+pub use notice::LiveNotice;
 pub use session_data::{MAX_SESSION_DATA_BYTES, SessionData};
 
 /// A person's number in the live room.

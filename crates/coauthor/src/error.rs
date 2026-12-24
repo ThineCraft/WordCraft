@@ -17,3 +17,31 @@ pub enum CoauthorError {
     #[error("document: {0}")]
     Docx(String),
 }
+
+/// Why personal Undo or Redo did nothing.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum HistoryError {
+    #[error("there is nothing of yours to undo")]
+    NothingToUndo,
+    #[error("there is nothing of yours to redo")]
+    NothingToRedo,
+}
+
+/// Why a live room call did not go through.
+#[derive(Debug, thiserror::Error)]
+pub enum WordLiveError {
+    #[error(transparent)]
+    Coauthor(#[from] CoauthorError),
+    #[error(transparent)]
+    Client(#[from] collab_live::client::ClientError),
+    #[error(transparent)]
+    Local(#[from] collab_live::client::LocalError),
+    /// The change was refused in the room and nothing changed; the notice says why.
+    #[error("refused in the live room: {0:?}")]
+    Refused(crate::LiveNotice),
+    /// The command itself failed, as it would outside a live room.
+    #[error(transparent)]
+    Command(#[from] wordcraft_engine::CmdError),
+    #[error(transparent)]
+    History(#[from] HistoryError),
+}

@@ -466,7 +466,7 @@ pub(crate) fn blocks_of<'d>(doc: &'d Document, ids: &DocIds, container: &Contain
     }
 }
 
-fn blocks_mut<'d>(doc: &'d mut Document, ids: &DocIds, container: &Container, depth: usize) -> Option<&'d mut Blocks> {
+pub(crate) fn blocks_mut<'d>(doc: &'d mut Document, ids: &DocIds, container: &Container, depth: usize) -> Option<&'d mut Blocks> {
     match container {
         Container::Body => Some(&mut doc.body),
         Container::Part(part) => doc.parts.get_mut(part).map(|p| &mut p.blocks),

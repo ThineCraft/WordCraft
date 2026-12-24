@@ -40,7 +40,7 @@ pub(crate) fn prepare<'e>(state: &SharedState, entry: &'e BlocksEntry) -> Result
 /// New numbers for the parts, comments, lists and abstract lists `entry` makes whose numbers
 /// are taken here, each the next free one, in entry order. A number with none free left stays,
 /// and the entry then has no effect.
-fn settle_numbers(state: &SharedState, entry: &BlocksEntry) -> Renumber {
+pub(crate) fn settle_numbers(state: &SharedState, entry: &BlocksEntry) -> Renumber {
     let doc = &state.doc;
     let mut map = Renumber::default();
 
