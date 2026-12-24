@@ -29,14 +29,10 @@ pub enum Entry {
     Release { blocks: Vec<BlockId> },
     /// The sender is still editing what they hold.
     Keep,
-    /// Everything one command changed (D490).
+    /// Everything one command changed (D490), with its author (D483). Document-level parts,
+    /// comment fields and picture references ride in it too, so there is no other content entry
+    /// (F10).
     Blocks(Box<BlocksEntry>),
-    /// Document-level parts, whole; the last wins (D479).
-    Part(Vec<DocPart>),
-    /// One comment's fields; the last wins.
-    Comment { id: u32, fields: wordcraft_doc::Comment },
-    /// A picture by its content hash; no bytes (D481).
-    Media(MediaRef),
 }
 
 /// Everything one command changed.
@@ -163,7 +159,7 @@ impl MediaRef {
 
 /// A document-level part that travels whole.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
 pub enum DocPart {
     Settings(Box<Settings>),
     LastSection(SectionProps),
@@ -173,7 +169,14 @@ pub enum DocPart {
     FootnoteSeparators(NoteSeparators),
     EndnoteSeparators(NoteSeparators),
     Glossary(Vec<BuildingBlock>),
-    StyleDefaults { chr: Box<CharProps>, para: Box<ParaProps> },
+    /// The style sheet's own fields: document defaults, whether a paragraph default is written,
+    /// and the file's latent styles.
+    StyleDefaults {
+        chr: Box<CharProps>,
+        para: Box<ParaProps>,
+        default_para_present: bool,
+        latent_styles: Option<String>,
+    },
 }
 
 /// One style set or removed by id (P7).

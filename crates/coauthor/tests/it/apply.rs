@@ -7,10 +7,10 @@ use collab_live::ids::IdMaker;
 use protocol::live::ParticipantNo;
 use serde_json::{Value, json};
 use wordcraft_coauthor::{
-    Applied, Applying, BlockId, BlocksEntry, Container, ContainerOps, Entry, NoEffect, Op, Participant, SharedState, WireBlock, apply, build_entry,
-    decode, encode, find_changes,
+    Applied, Applying, BlockId, BlocksEntry, Container, ContainerOps, Entry, NewPart, NoEffect, Op, Participant, SharedState, WireBlock, apply,
+    build_entry, decode, encode, find_changes,
 };
-use wordcraft_doc::{Block, CharProps, Document, Paragraph, Path, Pos, StoryRef, Table, para_block};
+use wordcraft_doc::{Block, CharProps, Document, Paragraph, PartKind, Path, Pos, StoryRef, Table, TextBody, para_block};
 use wordcraft_engine::{Selection, Session};
 
 const ANA: Participant = 1;
@@ -305,4 +305,100 @@ fn a_removed_identity_is_never_used_again() {
         }));
         assert!(matches!(room.send(ANA, 2, &again).effect, Err(NoEffect::Invalid(_))), "{container:?}");
     }
+}
+
+fn wire_para(text: &str) -> WireBlock {
+    WireBlock { block: (*para(text)).clone(), nested: Vec::new() }
+}
+
+fn by_hand(containers: Vec<ContainerOps>, parts_created: Vec<NewPart>, holds: Vec<BlockId>) -> Entry {
+    Entry::Blocks(Box::new(BlocksEntry { author: "person 1".into(), holds, containers, parts_created, ..BlocksEntry::default() }))
+}
+
+fn body_ops(ops: Vec<Op>) -> Vec<ContainerOps> {
+    vec![ContainerOps { container: Container::Body, ops }]
+}
+
+#[test]
+fn a_new_part_and_an_inserted_paragraph_apply_whatever_their_identity_order() {
+    let mut room = Room::new();
+    // A real edit that both inserts a paragraph and makes a footnote: the body's new paragraph
+    // gets the lower identity, but parts are made first.
+    let (entry, shown) = room.edit(ANA, |s| {
+        caret(s, 0, 5);
+        run(s, "text.newParagraph", json!({}));
+        run(s, "references.footnote", json!({}));
+    });
+    let Entry::Blocks(blocks) = &entry else { panic!("not a blocks entry") };
+    assert!(!blocks.parts_created.is_empty() && blocks.containers[0].ops.iter().any(|op| matches!(op, Op::Insert { .. })), "{blocks:?}");
+    assert!(room.send(ANA, 0, &entry).effect.is_ok());
+    assert_eq!(room.one.doc, shown);
+    room.one.ids.check_against(&room.one.doc).unwrap();
+
+    // The same by hand.
+    let anchor = room.body(1);
+    let (low, high) = (BlockId(ANA, 1_000), BlockId(ANA, 1_001));
+    let insert = Op::Insert { after: Some(anchor), blocks: vec![(low, wire_para("inserted"))] };
+    let part = NewPart { id: 900, kind: PartKind::Footnote, body: TextBody::default(), blocks: vec![(high, wire_para("note"))] };
+    assert!(room.send(ANA, 1, &by_hand(body_ops(vec![insert]), vec![part], Vec::new())).effect.is_ok());
+    assert_eq!(room.one.ids.locate(low), Some((Container::Body, 2)));
+    assert_eq!(room.one.ids.locate(high), Some((Container::Part(900), 0)));
+}
+#[test]
+fn every_paragraph_an_entry_changes_needs_its_hold_whatever_holds_names() {
+    let mut room = Room::new();
+    let (theirs, free) = (room.body(1), room.body(2));
+    room.send(BEN, 0, &hold(&[theirs]));
+    let replace = |id| Op::Replace { id, base_version: 0, block: Box::new(wire_para("changed")) };
+    let before = room.one.clone();
+    let refused = room.send(ANA, 1_000, &by_hand(body_ops(vec![replace(theirs)]), Vec::new(), Vec::new()));
+    assert_eq!(refused.effect, Err(NoEffect::HeldByOther { block: theirs, holder: BEN }));
+    assert_eq!(room.one, before);
+    // `holds` may name only paragraphs the entry changes.
+    let naming_another = by_hand(body_ops(vec![replace(free)]), Vec::new(), vec![room.body(0)]);
+    assert!(matches!(room.send(ANA, 1_500, &naming_another).effect, Err(NoEffect::Invalid(_))));
+    let naming_a_table = by_hand(body_ops(vec![replace(free)]), Vec::new(), vec![room.body(3)]);
+    assert!(matches!(room.send(ANA, 1_600, &naming_a_table).effect, Err(NoEffect::Invalid(_))));
+    // A free paragraph the entry changes becomes the sender's though `holds` leaves it out.
+    let taking = room.send(ANA, 2_000, &by_hand(body_ops(vec![replace(free)]), Vec::new(), Vec::new()));
+    assert!(taking.effect.is_ok() && taking.read_stamp);
+    assert_eq!(room.holder(free), Some(ANA));
+}
+
+#[test]
+fn an_insert_may_follow_a_block_the_same_entry_made() {
+    let mut room = Room::new();
+    let (pasted, shown) = room.edit(ANA, |s| {
+        caret(s, 1, 4);
+        run(s, "edit.pasteText", json!({ "text": "first pasted\nsecond pasted\nthird" }));
+    });
+    assert!(room.send(ANA, 0, &pasted).effect.is_ok());
+    assert_eq!(room.one.doc, shown);
+
+    let anchor = room.body(0);
+    let (first, second) = (BlockId(ANA, 100), BlockId(ANA, 101));
+    let chained = by_hand(
+        body_ops(vec![
+            Op::Insert { after: Some(anchor), blocks: vec![(first, wire_para("one"))] },
+            Op::Insert { after: Some(first), blocks: vec![(second, wire_para("two"))] },
+        ]),
+        Vec::new(),
+        Vec::new(),
+    );
+    assert!(room.send(ANA, 1, &chained).effect.is_ok());
+    assert_eq!((room.body(1), room.body(2)), (first, second));
+}
+
+#[test]
+fn style_sheet_flags_travel() {
+    let mut room = Room::new();
+    let present = !room.one.doc.styles.default_para_present;
+    let (entry, shown) = room.edit(ANA, |s| {
+        let sheet = Arc::make_mut(&mut s.doc.styles);
+        sheet.default_para_present = present;
+        sheet.latent_styles = Some("<w:latentStyles w:count=\"1\"/>".into());
+    });
+    assert!(room.send(ANA, 0, &entry).effect.is_ok());
+    assert_eq!(room.one.doc.styles.default_para_present, present);
+    assert_eq!(room.one.doc, shown);
 }

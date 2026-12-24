@@ -243,9 +243,19 @@ impl DocIds {
         self.place(container, at, id, 1)
     }
 
-    /// Adds the identity of a new tracked-change record, after the others.
+    /// Puts a new identity, already checked to be fresh, at block `at` of `container`. Unlike
+    /// [`Self::insert`] the order new identities arrive in does not matter: an entry may place a
+    /// higher one (a new part's block) before a lower one (a block inserted in the body).
+    pub(crate) fn place_new(&mut self, container: &Container, at: u32, id: BlockId) -> Result<(), CoauthorError> {
+        self.place(container, at, id, 1)?;
+        self.use_up(id, 1);
+        Ok(())
+    }
+
+    /// Adds the identity of a new tracked-change record, already checked to be fresh, after
+    /// the others.
     pub(crate) fn push_revision(&mut self, id: BlockId) -> Result<(), CoauthorError> {
-        if !self.is_fresh(id) || self.revisions.contains(&id) {
+        if self.revisions.contains(&id) {
             return Err(IdError::Taken(id).into());
         }
         self.revisions.push(id);

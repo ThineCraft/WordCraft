@@ -90,29 +90,11 @@ pub struct Applied {
 
 /// Applies one entry; an entry that has no effect changes nothing.
 pub fn apply(state: &mut SharedState, entry: &Entry, applying: Applying) -> Applied {
-    let done = |read_stamp| Applied { effect: Ok(()), read_stamp };
     match entry {
         Entry::Hold { blocks } => hold(state, blocks, applying),
         Entry::Release { blocks } => release(state, blocks, applying.participant),
         Entry::Keep => keep(state, applying),
         Entry::Blocks(blocks) => apply_blocks(state, blocks, applying),
-        Entry::Part(parts) => {
-            for part in parts {
-                set_doc_part(&mut state.doc, part);
-            }
-            done(false)
-        }
-        Entry::Comment { id, fields } => {
-            state.doc.comments.insert(*id, fields.clone());
-            done(false)
-        }
-        Entry::Media(media) => {
-            if !media.is_well_formed() {
-                return Applied { effect: Err(invalid("a picture hash is not 64 hex digits")), read_stamp: false };
-            }
-            note_media(&state.doc, &mut state.missing_media, media);
-            done(false)
-        }
     }
 }
 
@@ -194,8 +176,8 @@ fn keep(state: &mut SharedState, applying: Applying) -> Applied {
 /// stamp is checked (blocks exist, versions, anchors, identities); then the holds, which may.
 fn apply_blocks(state: &mut SharedState, entry: &BlocksEntry, applying: Applying) -> Applied {
     let who = applying.participant;
-    let touched = match check_blocks(state, entry, who) {
-        Ok(touched) => touched,
+    let Checked { touched, take } = match check_blocks(state, entry, who) {
+        Ok(checked) => checked,
         Err(no) => return Applied { effect: Err(no), read_stamp: false },
     };
     let mut read_stamp = false;
@@ -213,8 +195,8 @@ fn apply_blocks(state: &mut SharedState, entry: &BlocksEntry, applying: Applying
     }
     // A hold that changes hands from nobody reads the stamp too (P5), as does the first hold of
     // someone who held nothing.
-    let takes_free = entry.holds.iter().any(|id| state.ids.locate(*id).is_some() && state.holds.holder(*id).is_none());
-    let first_hold = !entry.holds.is_empty() && !state.holds.holds_any(who);
+    let takes_free = take.iter().any(|id| state.ids.locate(*id).is_some() && state.holds.holder(*id).is_none());
+    let first_hold = !take.is_empty() && !state.holds.holds_any(who);
     read_stamp |= takes_free || first_hold;
 
     let mut work = Work { doc: state.doc.clone(), ids: (*state.ids).clone(), gone: Vec::new(), rev_map: Vec::new() };
@@ -228,8 +210,8 @@ fn apply_blocks(state: &mut SharedState, entry: &BlocksEntry, applying: Applying
     let mut holds = (*state.holds).clone();
     holds.forget(&work.gone);
     holds.forget(&taken_from_others);
-    if !entry.holds.is_empty() {
-        holds.take(&entry.holds, who, if read_stamp { applying.stamp_ms } else { None });
+    if !take.is_empty() {
+        holds.take(&take, who, if read_stamp { applying.stamp_ms } else { None });
     }
     state.doc = work.doc;
     state.ids = Arc::new(work.ids);
@@ -242,11 +224,20 @@ fn apply_blocks(state: &mut SharedState, entry: &BlocksEntry, applying: Applying
     Applied { effect: Ok(()), read_stamp }
 }
 
-/// The existing blocks whose holds the entry needs, in entry order: those it replaces or
-/// removes, everything nested in a table it replaces or removes (D478), and the blocks of parts
-/// it removes.
-fn check_blocks(state: &SharedState, entry: &BlocksEntry, who: Participant) -> Result<Vec<BlockId>, NoEffect> {
-    let mut check = Check { state, who, touched: Vec::new(), named: BTreeSet::new(), new: BTreeSet::new(), holdable: BTreeSet::new() };
+/// What a `blocks` entry needs from the holds.
+struct Checked {
+    /// The existing blocks whose holds the entry needs, in entry order: those it replaces or
+    /// removes, everything nested in a table it replaces or removes (D478), and the blocks of
+    /// parts it removes. Each must be free, the sender's, or stale.
+    touched: Vec<BlockId>,
+    /// The paragraphs the sender holds once the entry applies: every paragraph it replaces or
+    /// makes (D474), whether or not its `holds` names them.
+    take: Vec<BlockId>,
+}
+
+fn check_blocks(state: &SharedState, entry: &BlocksEntry, who: Participant) -> Result<Checked, NoEffect> {
+    let mut check =
+        Check { state, who, touched: Vec::new(), named: BTreeSet::new(), new: BTreeSet::new(), new_depth: BTreeMap::new(), paragraphs: Vec::new() };
     let (doc, ids) = (&state.doc, &*state.ids);
     if has_repeats_u32(&entry.parts_removed) {
         return Err(invalid("a part is removed twice"));
@@ -288,14 +279,15 @@ fn check_blocks(state: &SharedState, entry: &BlocksEntry, who: Participant) -> R
             check.op(&ops.container, op)?;
         }
     }
-    if let Some(id) = entry.holds.iter().find(|id| !check.holdable.contains(id)) {
-        return Err(invalid(format!("the entry holds {id:?}, which it does not change")));
+    // `holds` repeats what the entry's changes take; it may name nothing else.
+    if let Some(id) = entry.holds.iter().find(|id| !check.paragraphs.contains(id)) {
+        return Err(invalid(format!("the entry holds {id:?}, which is not a paragraph it changes")));
     }
     if entry.media.iter().any(|m| !m.is_well_formed()) {
         return Err(invalid("a picture hash is not 64 hex digits"));
     }
     let mut seen = BTreeSet::new();
-    Ok(check.touched.into_iter().filter(|id| seen.insert(*id)).collect())
+    Ok(Checked { touched: check.touched.into_iter().filter(|id| seen.insert(*id)).collect(), take: check.paragraphs })
 }
 
 fn has_repeats_u32(ids: &[u32]) -> bool {
@@ -310,8 +302,11 @@ struct Check<'a> {
     named: BTreeSet<BlockId>,
     /// Identities the entry gives out.
     new: BTreeSet<BlockId>,
-    /// What the entry may hold: blocks it replaces, makes or puts back.
-    holdable: BTreeSet<BlockId>,
+    /// How many tables deep the container of each new top-level block is, so that a later
+    /// insert of the same entry may follow it.
+    new_depth: BTreeMap<BlockId, usize>,
+    /// The paragraphs the entry replaces or makes, in entry order.
+    paragraphs: Vec<BlockId>,
 }
 
 impl Check<'_> {
@@ -345,7 +340,11 @@ impl Check<'_> {
         match op {
             Op::Replace { id, base_version, block } => {
                 let (home, old) = self.existing(*id, *base_version)?;
-                self.holdable.insert(*id);
+                if block.block.as_para().is_some() {
+                    self.paragraphs.push(*id);
+                }
+                // The blocks nested in a table replaced whole are all checked for holds, and the
+                // ones it keeps for their versions; the ones it drops are not: delete wins (D478).
                 let old_nested = match &*old {
                     Block::Table(_) => self.state.ids.nested_in(*id),
                     Block::Para(_) => Vec::new(),
@@ -356,10 +355,14 @@ impl Check<'_> {
             }
             Op::Insert { after, blocks } => {
                 let depth = match after {
-                    Some(anchor) => {
-                        let (home, _) = self.state.ids.locate(*anchor).ok_or(NoEffect::MissingAnchor { block: *anchor })?;
-                        self.depth(&home)?
-                    }
+                    // An anchor may be a block an earlier insert of this entry made.
+                    Some(anchor) => match self.new_depth.get(anchor) {
+                        Some(depth) => *depth,
+                        None => {
+                            let (home, _) = self.state.ids.locate(*anchor).ok_or(NoEffect::MissingAnchor { block: *anchor })?;
+                            self.depth(&home)?
+                        }
+                    },
                     None => {
                         if let Container::Cell { table, .. } = container
                             && self.state.ids.locate(*table).is_none()
@@ -389,7 +392,10 @@ impl Check<'_> {
 
     fn new_block(&mut self, id: BlockId, block: &WireBlock, depth: usize) -> Result<(), NoEffect> {
         self.fresh(id)?;
-        self.holdable.insert(id);
+        self.new_depth.insert(id, depth);
+        if block.block.as_para().is_some() {
+            self.paragraphs.push(id);
+        }
         self.nested(block, depth, &BTreeSet::new())
     }
 
@@ -413,7 +419,6 @@ impl Check<'_> {
                     return Err(invalid(format!("new block {id:?} has a version")));
                 }
             }
-            self.holdable.insert(*id);
         }
         Ok(())
     }
@@ -591,7 +596,7 @@ impl Work {
             return Err(format!("{container:?} has no place {at}"));
         }
         list.insert(at as usize, block.clone());
-        self.ids.insert(container, at, id, 1).map_err(|e| e.to_string())?;
+        self.ids.place_new(container, at, id).map_err(|e| e.to_string())?;
         if let Block::Table(table) = &*block {
             let depth = self.ids.depth(container).ok_or("a container is too deep")?;
             self.place_cells(id, table, depth, &mut sent.nested.iter(), &BTreeMap::new())?;
@@ -676,7 +681,7 @@ impl Work {
                             self.ids.put_back(&container, at, *nested).map_err(|e| e.to_string())?;
                             self.ids.set_version(*nested, if **old == **block { *version } else { version.saturating_add(1) });
                         }
-                        None => self.ids.insert(&container, at, *nested, 1).map_err(|e| e.to_string())?,
+                        None => self.ids.place_new(&container, at, *nested).map_err(|e| e.to_string())?,
                     }
                     if let Block::Table(inner) = &**block {
                         self.place_cells(*nested, inner, depth + 1, listed, was)?;
@@ -698,10 +703,12 @@ fn set_doc_part(doc: &mut Document, part: &DocPart) {
         DocPart::FootnoteSeparators(separators) => doc.footnote_separators = separators.clone(),
         DocPart::EndnoteSeparators(separators) => doc.endnote_separators = separators.clone(),
         DocPart::Glossary(glossary) => doc.glossary = glossary.clone(),
-        DocPart::StyleDefaults { chr, para } => {
+        DocPart::StyleDefaults { chr, para, default_para_present, latent_styles } => {
             let sheet = Arc::make_mut(&mut doc.styles);
             sheet.default_chr = (**chr).clone();
             sheet.default_para = (**para).clone();
+            sheet.default_para_present = *default_para_present;
+            sheet.latent_styles.clone_from(latent_styles);
         }
     }
 }

@@ -60,7 +60,12 @@ fn full_blocks() -> BlocksEntry {
             NumberingOp::SetAbstract(AbstractNum { id: 2, ..AbstractNum::default() }),
             NumberingOp::RemoveAbstract(1),
         ],
-        doc_parts: vec![DocPart::StyleDefaults { chr: Box::default(), para: Box::default() }],
+        doc_parts: vec![DocPart::StyleDefaults {
+            chr: Box::default(),
+            para: Box::default(),
+            default_para_present: true,
+            latent_styles: Some("<w:latentStyles/>".into()),
+        }],
         media: vec![media()],
     }
 }
@@ -77,18 +82,20 @@ fn every_entry_kind_round_trips() {
         Entry::Keep,
         Entry::Blocks(Box::new(full_blocks())),
         Entry::Blocks(Box::new(BlocksEntry { author: "Ben".into(), ..BlocksEntry::default() })),
-        Entry::Part(vec![
-            DocPart::Settings(Box::default()),
-            DocPart::LastSection(SectionProps::default()),
-            DocPart::Core(CoreProps::default()),
-            DocPart::Sources(Vec::new()),
-            DocPart::CustomProps(Vec::new()),
-            DocPart::FootnoteSeparators(NoteSeparators::default()),
-            DocPart::EndnoteSeparators(NoteSeparators { separator: Some(vec![Arc::new(para("—"))]), ..NoteSeparators::default() }),
-            DocPart::Glossary(Vec::new()),
-        ]),
-        Entry::Comment { id: 3, fields: Comment { author: "Ana".into(), parent: Some(1), ..Comment::default() } },
-        Entry::Media(media()),
+        Entry::Blocks(Box::new(BlocksEntry {
+            author: "Cai".into(),
+            doc_parts: vec![
+                DocPart::Settings(Box::default()),
+                DocPart::LastSection(SectionProps::default()),
+                DocPart::Core(CoreProps::default()),
+                DocPart::Sources(Vec::new()),
+                DocPart::CustomProps(Vec::new()),
+                DocPart::FootnoteSeparators(NoteSeparators::default()),
+                DocPart::EndnoteSeparators(NoteSeparators { separator: Some(vec![Arc::new(para("—"))]), ..NoteSeparators::default() }),
+                DocPart::Glossary(Vec::new()),
+            ],
+            ..BlocksEntry::default()
+        })),
     ];
     for entry in entries {
         let payload = encode(&entry).unwrap();

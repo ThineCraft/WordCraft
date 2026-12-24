@@ -279,8 +279,17 @@ fn doc_parts(before: &Document, after: &Document, change: &Change, entry: &mut B
                         entry.styles.push(StyleOp::Remove(style.id.clone()));
                     }
                 }
-                if old.default_chr != new.default_chr || old.default_para != new.default_para {
-                    entry.doc_parts.push(DocPart::StyleDefaults { chr: Box::new(new.default_chr.clone()), para: Box::new(new.default_para.clone()) });
+                if old.default_chr != new.default_chr
+                    || old.default_para != new.default_para
+                    || old.default_para_present != new.default_para_present
+                    || old.latent_styles != new.latent_styles
+                {
+                    entry.doc_parts.push(DocPart::StyleDefaults {
+                        chr: Box::new(new.default_chr.clone()),
+                        para: Box::new(new.default_para.clone()),
+                        default_para_present: new.default_para_present,
+                        latent_styles: new.latent_styles.clone(),
+                    });
                 }
             }
             DocPartKind::Numbering => {
