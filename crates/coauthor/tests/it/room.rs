@@ -546,3 +546,40 @@ fn direct_edit_overtaken_by_the_room_is_reported() {
     settle(&mut server, &mut eds, T0 + 1_000, 1_000);
     agree(&eds);
 }
+
+#[test]
+fn kept_draft_frame_leaves_before_later_entries() {
+    let (mut server, mut eds) = room(&["Ana", "Ben"]);
+    let a = eds[0].type_at(body(1, 0), "a", 100);
+    server.share(&mut eds, 0, &a, T0, 110);
+    assert!(entries(&eds[0].type_on("b", 150)).is_empty(), "the second keystroke waits in the draft");
+    let typed = eds[0].text(1);
+    let big = "x".repeat(MAX_PAYLOAD_BYTES + 1_000);
+    let refused = eds[0].submit("text.insert", json!({"text": big}), 200);
+    assert!(matches!(refused, Err(WordLiveError::Refused(LiveNotice::TooLarge))));
+    // No tick: the next command's frames go straight to the room.
+    let later = eds[0].type_at(body(3, 0), "c", 250);
+    server.share(&mut eds, 0, &later, T0 + 10, 260);
+    settle(&mut server, &mut eds, T0 + 1_000, 1_000);
+    agree(&eds);
+    assert_eq!(eds[1].text(1), typed, "the kept typing reached the room");
+    assert_eq!(eds[1].text(3), "cdelta paragraph");
+}
+#[test]
+fn dropped_direct_edit_that_only_removed_text_tells_nothing_empty() {
+    let (mut server, mut eds) = room(&["Ana", "Ben"]);
+    let b = eds[1].type_at(body(3, 0), "Ben ", 100);
+    eds[0].s.doc.body.remove(1);
+    let proposed = server.proposals(&eds[1], &b);
+    for p in &proposed {
+        let entry = server.order(p, T0);
+        server.receive_only(&mut eds[0], &entry, 200);
+        server.deliver(&mut eds[1], &entry, 200);
+    }
+    let ed = &mut eds[0];
+    ed.co.sync_outside(&mut ed.s, 300).expect("syncing works");
+    let empty: Vec<LiveNotice> = eds[0].notices().into_iter().filter(|n| matches!(n, LiveNotice::NotKept { text } if text.is_empty())).collect();
+    assert!(empty.is_empty(), "no notice without text to copy");
+    settle(&mut server, &mut eds, T0 + 1_000, 1_000);
+    agree(&eds);
+}

@@ -148,11 +148,14 @@ pub(crate) struct DeterministicServer {
     seq: u64,
     next_participant: u32,
     log: Vec<Ordered>,
+    /// The highest local number stored for each client: as the live room does, a lower or
+    /// equal one arriving later is refused as out of order.
+    last_local: Vec<(ClientId, u64)>,
 }
 
 impl DeterministicServer {
     pub(crate) fn new() -> DeterministicServer {
-        DeterministicServer { seq: 0, next_participant: 1, log: Vec::new() }
+        DeterministicServer { seq: 0, next_participant: 1, log: Vec::new(), last_local: Vec::new() }
     }
 
     /// `ed` joins with a new place and loads the base and every entry so far.
@@ -224,6 +227,13 @@ impl DeterministicServer {
 
     /// Puts `proposed` next in the log, stamped `at_ms`.
     pub(crate) fn order(&mut self, proposed: &Proposed, at_ms: i64) -> Ordered {
+        match self.last_local.iter_mut().find(|(client, _)| *client == proposed.client) {
+            Some((_, last)) => {
+                assert!(proposed.local.0 > *last, "the room refuses local {} after {}: out of order", proposed.local.0, last);
+                *last = proposed.local.0;
+            }
+            None => self.last_local.push((proposed.client, proposed.local.0)),
+        }
         self.seq += 1;
         let frame = json!({
             "type":"entry",

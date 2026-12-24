@@ -185,11 +185,15 @@ impl WordCoauthor {
 
     /// A new connection is open: returns the join frame.
     pub fn connected(&mut self, now_ms: u64) -> Vec<String> {
+        // Frames kept for the old connection go again from the client, which counts every
+        // waiting entry as unsent once it reconnects.
+        self.outbox.clear();
         self.client.connected(now_ms)
     }
 
     /// The connection dropped. Typing goes on into the draft, which is sent once live again.
     pub fn disconnected(&mut self, now_ms: u64) {
+        self.outbox.clear();
         self.client.disconnected(now_ms);
     }
 
@@ -197,7 +201,7 @@ impl WordCoauthor {
     pub fn receive(&mut self, frame: &str, now_ms: u64) -> Result<Step, WordLiveError> {
         let step = self.client.receive(&mut self.editor, frame, now_ms)?;
         self.after_step(&step);
-        Ok(step)
+        Ok(self.outbox_first(step))
     }
 
     /// Resets the editor to the base [`Event::LoadBase`] named; call [`Self::base_ready`] next.
@@ -214,7 +218,7 @@ impl WordCoauthor {
     pub fn base_ready(&mut self, now_ms: u64) -> Result<Step, WordLiveError> {
         let step = self.client.base_ready(&mut self.editor, now_ms)?;
         self.after_step(&step);
-        Ok(step)
+        Ok(self.outbox_first(step))
     }
 
     /// Runs a command on the person's session and shares what it changed.
@@ -259,7 +263,7 @@ impl WordCoauthor {
             self.note_caret(session);
         }
         self.housekeeping(now_ms, &mut step);
-        Ok((value, step))
+        Ok((value, self.outbox_first(step)))
     }
 
     /// Shares whatever changed the session's document outside [`Self::submit`] (drag and drop,
@@ -270,14 +274,14 @@ impl WordCoauthor {
     pub fn sync_outside(&mut self, session: &mut Session, now_ms: u64) -> Result<Step, WordLiveError> {
         if self.behind {
             self.show(session);
-            return Ok(Step::default());
+            return Ok(self.outbox_first(Step::default()));
         }
         let before_doc = self.shown.clone();
         let before_sel = session.sel.clone();
         let mut step = Step::default();
         self.share_or_keep(session, before_doc, before_sel, None, now_ms, &mut step)?;
         self.housekeeping(now_ms, &mut step);
-        Ok(step)
+        Ok(self.outbox_first(step))
     }
 
     /// Puts the shared document, with the draft on top, into the session. The caret and the
@@ -376,6 +380,17 @@ impl WordCoauthor {
     }
 
     // ---------------------------------------------------------------------------------------
+
+    /// Puts the kept frames ahead of `step`'s, so entries leave in the order the client numbered
+    /// them: the room refuses a local number lower than one it already stored.
+    fn outbox_first(&mut self, mut step: Step) -> Step {
+        if !self.outbox.is_empty() {
+            let mut send = std::mem::take(&mut self.outbox);
+            send.append(&mut step.send);
+            step.send = send;
+        }
+        step
+    }
 
     fn me(&self) -> Option<Participant> {
         self.client.participant().map(|p| p.0)
@@ -719,7 +734,11 @@ impl WordCoauthor {
                 BlockOp::Remove { .. } => {}
             }
         }
-        self.notices.push(LiveNotice::NotKept { text: lines.join("\n") });
+        let text = lines.join("\n");
+        // An edit that only removed blocks has no text to copy back.
+        if !text.is_empty() {
+            self.notices.push(LiveNotice::NotKept { text });
+        }
     }
 
     /// Remembers the paragraph the caret is in; the session shows [`Self::shown`].
