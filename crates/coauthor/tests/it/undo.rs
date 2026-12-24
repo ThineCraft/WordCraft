@@ -577,3 +577,61 @@ fn redo_brings_back_a_footnote_a_comment_and_a_list_whole() {
     redo_brings_back_whole("review.newComment", json!({"text": "why?"}), (body(1, 0), body(1, 4)));
     redo_brings_back_whole("para.bullets", json!({}), (body(1, 0), body(1, 0)));
 }
+
+/// Ana types in a cell, then `command` changes the table's structure around it; undo twice
+/// takes back both. The table comes back whole, by a replace that gives its cells new
+/// identities (F3), and the typing names them by those.
+fn table_change_then_undo_twice(command: &str, select: (Pos, Pos)) {
+    let (mut server, mut eds) = room(&["Ana", "Ben"]);
+    let start = cell_texts(&eds[0], TABLE);
+    let a = eds[0].type_at(cell(0, 0, 0), "Ana ", 100);
+    server.share(&mut eds, 0, &a, T0, 110);
+    eds[0].select(select.0, select.1);
+    let changed = eds[0].submit(command, json!({}), 200).expect("the table change is shared");
+    server.share(&mut eds, 0, &changed, T0 + 100, 210);
+    assert_ne!(cell_texts(&eds[1], TABLE).len(), start.len() * 2, "{command} changed the table");
+
+    for k in 0..2u64 {
+        let now = 1_000 + k * 1_000;
+        let undone = undo(&mut eds[0], now).unwrap_or_else(|e| panic!("{command}: undo {k}: {e:?}"));
+        server.share(&mut eds, 0, &undone, T0 + now as i64, now + 10);
+        settle(&mut server, &mut eds, T0 + now as i64 + 500, now + 500);
+        agree(&eds);
+    }
+    assert_eq!(cell_texts(&eds[1], TABLE), start, "{command}: everything Ana did is undone");
+    assert!(eds[0].notices().is_empty(), "{command}: nothing was left alone, and nobody else is blamed");
+}
+
+#[test]
+fn undo_puts_back_a_deleted_row_and_then_the_typing_in_it() {
+    table_change_then_undo_twice("table.deleteRow", (cell(0, 0, 0), cell(0, 0, 0)));
+}
+
+#[test]
+fn undo_takes_back_a_row_inserted_above_and_then_the_typing_below_it() {
+    table_change_then_undo_twice("table.insertRowAbove", (cell(0, 0, 0), cell(0, 0, 0)));
+}
+
+#[test]
+fn undo_unmerges_cells_and_then_takes_back_the_typing_in_them() {
+    table_change_then_undo_twice("table.merge", (cell(0, 0, 0), cell(0, 1, 4)));
+}
+
+#[test]
+fn bullets_on_a_list_removed_first_are_told_as_not_made_not_as_lost_text() {
+    let (mut server, mut eds) = room(&["Ana", "Ben"]);
+    eds[0].caret(body(1, 0));
+    let made = eds[0].submit("para.bullets", json!({}), 100).expect("the list is shared");
+    server.share(&mut eds, 0, &made, T0, 110);
+    move_caret(&mut server, &mut eds, 0, body(0, 0), T0 + 100, 200);
+    settle(&mut server, &mut eds, T0 + 200, 300);
+
+    let undone = undo(&mut eds[0], 400).expect("Ana's undo");
+    eds[1].caret(body(3, 0));
+    let used = eds[1].submit("para.bullets", json!({}), 400).expect("Ben's bullets join Ana's list");
+    server.share(&mut eds, 0, &undone, T0 + 400, 410);
+    server.share(&mut eds, 1, &used, T0 + 401, 420);
+    settle(&mut server, &mut eds, T0 + 1_000, 1_000);
+    agree(&eds);
+    assert_eq!(eds[1].notices(), vec![LiveNotice::RemovedFirst], "Ben typed nothing, so he is told his change was not made");
+}

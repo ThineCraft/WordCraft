@@ -1088,9 +1088,13 @@ impl WordCoauthor {
         }
         if failed
             && !sent.told
-            && let Some(LostText { block, winner, text, took_hold }) = result.and_then(|r| r.lost)
+            && let Some(LostText { block, winner, text, took_hold, removed_first }) = result.and_then(|r| r.lost)
         {
-            self.lost.insert(block, Lost { winner, text, race: took_hold });
+            if removed_first {
+                self.notices.push(LiveNotice::RemovedFirst);
+            } else {
+                self.lost.insert(block, Lost { winner, text, race: took_hold });
+            }
         }
     }
 

@@ -27,6 +27,9 @@ pub struct LostText {
     /// Whether the entry was taking the block's hold (a race for a free paragraph), rather than
     /// changing one the person already held.
     pub took_hold: bool,
+    /// The entry was refused only because a list, comment or part it used was removed first,
+    /// and it changed no text: nothing typed was lost, only the change was not made.
+    pub removed_first: bool,
 }
 
 impl std::fmt::Debug for LostText {
@@ -36,6 +39,7 @@ impl std::fmt::Debug for LostText {
             .field("winner", &self.winner)
             .field("text_len", &self.text.len())
             .field("took_hold", &self.took_hold)
+            .field("removed_first", &self.removed_first)
             .finish()
     }
 }
@@ -190,7 +194,23 @@ fn lost_text(state: &SharedState, entry: &Entry, no: &NoEffect) -> Option<LostTe
     for part in &blocks.parts_created {
         lines.extend(part.blocks.iter().filter_map(|(_, b)| b.block.as_para().map(|p| p.plain_text())));
     }
-    Some(LostText { block, winner, text: lines.join("\n"), took_hold: blocks.holds.contains(&block) })
+    let removed_first = matches!(no, NoEffect::Unnamed(_)) && !types_text(state, blocks);
+    Some(LostText { block, winner, text: lines.join("\n"), took_hold: blocks.holds.contains(&block), removed_first })
+}
+
+/// Whether `entry` changes any text: a paragraph it replaces reads otherwise than it does in
+/// `state`, or a paragraph it makes has text.
+fn types_text(state: &SharedState, entry: &crate::BlocksEntry) -> bool {
+    let has_text = |block: &wordcraft_doc::Block| block.as_para().is_some_and(|p| !p.plain_text().is_empty());
+    let made = entry.parts_created.iter().flat_map(|p| &p.blocks).any(|(_, b)| has_text(&b.block));
+    made || entry.containers.iter().flat_map(|c| &c.ops).any(|op| match op {
+        Op::Replace { id, block, .. } => {
+            let now = crate::apply::block_at(&state.doc, &state.ids, *id).and_then(|b| b.as_para().map(|p| p.plain_text()));
+            block.block.as_para().map(|p| p.plain_text()) != now
+        }
+        Op::Insert { blocks, .. } => blocks.iter().any(|(_, b)| has_text(&b.block)),
+        Op::Remove { .. } => false,
+    })
 }
 
 fn first_named(containers: &[crate::ContainerOps]) -> Option<BlockId> {

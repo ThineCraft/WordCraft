@@ -49,8 +49,9 @@ pub struct GuardedBlock {
     pub before: Option<Arc<Block>>,
     pub after: Option<Arc<Block>>,
     pub after_version: u64,
-    /// For a removed table, the identities the blocks in its cells had, at any depth, in
-    /// document order: the rest of the history names them, and follows them when it comes back.
+    /// For a table removed or replaced, the identities the blocks in its cells had before, at any
+    /// depth, in document order: the rest of the history names them, and follows them when undo
+    /// puts the table back.
     pub nested: Vec<BlockId>,
 }
 
@@ -498,8 +499,9 @@ impl Recorder<'_> {
         let before = old.map(|b| retable(b, self.was_revs, table).unwrap_or_else(|| b.clone()));
         let after = new.map(|b| retable(b, self.now_revs, table).unwrap_or_else(|| b.clone()));
         let after_version = if new.is_some() { self.after.ids.version(id) } else { 0 };
-        // A table that goes takes its cells with it; they come back with it.
-        let nested = if new.is_none() { self.before.ids.nested_in(id) } else { Vec::new() };
+        // The blocks in the cells of a table as it was: when undo puts it back, removed or
+        // replaced, they come back with new identities, which the rest of the history follows.
+        let nested = if old.is_some_and(|b| b.as_table().is_some()) { self.before.ids.nested_in(id) } else { Vec::new() };
         self.action.blocks.push(GuardedBlock { container, id, anchor, before, after, after_version, nested });
     }
 
@@ -748,7 +750,8 @@ struct Plan {
     parts: Vec<Vec<BlockId>>,
     /// The tracked-change records brought back, in the order the entry adds them.
     revisions: Vec<BlockId>,
-    /// The old identities of the blocks nested in each table brought back, by its own.
+    /// The old identities of the blocks nested in each table brought back or put back, by its
+    /// own, in the document order of the content the entry sends.
     nested: BTreeMap<BlockId, Vec<BlockId>>,
 }
 
@@ -757,10 +760,19 @@ impl Plan {
     fn pair(&self, old: &[BlockId], new: &[(BlockId, WireBlock)], out: &mut BTreeMap<BlockId, BlockId>) {
         for (old, (new, wire)) in old.iter().zip(new) {
             out.insert(*old, *new);
-            if let Some(nested) = self.nested.get(old) {
-                out.extend(nested.iter().zip(&wire.nested).map(|(old, (new, _))| (*old, *new)));
-            }
+            self.pair_nested(*old, wire, out);
         }
+    }
+
+    /// The blocks nested in table `old`, put back as `wire`: the content is the one recorded,
+    /// so position `i` of `wire.nested` is the block that had the `i`-th recorded identity.
+    /// One kept as it was pairs with itself and is left out.
+    fn pair_nested(&self, old: BlockId, wire: &WireBlock, out: &mut BTreeMap<BlockId, BlockId>) {
+        let Some(nested) = self.nested.get(&old) else { return };
+        if nested.len() != wire.nested.len() {
+            return;
+        }
+        out.extend(nested.iter().zip(&wire.nested).filter(|(old, (new, _))| *old != new).map(|(old, (new, _))| (*old, *new)));
     }
 
     /// The new identity of every block and record the entry brings back, by its old one.
@@ -768,13 +780,16 @@ impl Plan {
         let (mut blocks, mut revisions) = (BTreeMap::new(), BTreeMap::new());
         let Entry::Blocks(sent) = entry else { return (blocks, revisions) };
         for ops in &sent.containers {
-            let Some(groups) = self.inserts.get(&ops.container) else { continue };
-            let mut groups = groups.iter();
+            let mut groups = self.inserts.get(&ops.container).into_iter().flatten();
             for op in &ops.ops {
-                if let Op::Insert { blocks: new, .. } = op
-                    && let Some(old) = groups.next()
-                {
-                    self.pair(old, new, &mut blocks);
+                match op {
+                    Op::Insert { blocks: new, .. } => {
+                        if let Some(old) = groups.next() {
+                            self.pair(old, new, &mut blocks);
+                        }
+                    }
+                    Op::Replace { id, block, .. } => self.pair_nested(*id, block, &mut blocks),
+                    Op::Remove { .. } => {}
                 }
             }
         }
@@ -1112,7 +1127,7 @@ impl Planner<'_> {
             self.ops.entry(group.container).or_default().push(BlockOp::Insert { after: group.anchor, blocks });
         }
         self.change.containers = std::mem::take(&mut self.ops).into_iter().map(|(container, ops)| ContainerChange { container, ops }).collect();
-        let nested = action.blocks.iter().filter(|b| b.after.is_none() && !b.nested.is_empty()).map(|b| (b.id, b.nested.clone())).collect();
+        let nested = action.blocks.iter().filter(|b| !b.nested.is_empty()).map(|b| (b.id, b.nested.clone())).collect();
         Plan {
             target: self.target,
             change: self.change,

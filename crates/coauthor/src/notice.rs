@@ -31,6 +31,9 @@ pub enum LiveNotice {
     UndoLeft { blocks: usize, parts: usize },
     /// Undo or Redo was refused.
     UndoRefused { reason: String },
+    /// The change was not made: a list, comment or part it used was removed by someone else
+    /// first. No typed text was lost.
+    RemovedFirst,
     /// The server refused the person's change.
     ChangeRefused { reason: RefusedReason },
     /// New changes wait: the unsaved log is at its limit.
@@ -77,6 +80,7 @@ impl fmt::Debug for LiveNotice {
             Self::NotKept { text } => f.debug_struct("NotKept").field("text_len", &text.len()).finish(),
             Self::TooLarge => f.write_str("TooLarge"),
             Self::TableHeld => f.write_str("TableHeld"),
+            Self::RemovedFirst => f.write_str("RemovedFirst"),
             Self::Unshared { command } => f.debug_struct("Unshared").field("command", command).finish(),
             Self::UndoLeft { blocks, parts } => f.debug_struct("UndoLeft").field("blocks", blocks).field("parts", parts).finish(),
             Self::UndoRefused { reason } => f.debug_struct("UndoRefused").field("reason_len", &reason.len()).finish(),
