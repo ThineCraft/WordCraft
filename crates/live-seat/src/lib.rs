@@ -659,9 +659,9 @@ impl LiveSeat {
         let Some(coauthor) = self.coauthor.as_ref().filter(|_| self.base_loaded) else { return Vec::new() };
         let me = coauthor.participant();
         let mut held: BTreeMap<u32, Vec<_>> = BTreeMap::new();
-        for (id, who) in &coauthor.holds().by_block {
-            if let Some(at) = coauthor.ids().block_path(*id) {
-                held.entry(*who).or_default().push(at);
+        for (id, who) in coauthor.others_holds() {
+            if let Some(at) = coauthor.ids().block_path(id) {
+                held.entry(who).or_default().push(at);
             }
         }
         for participant in self.carets.keys() {
@@ -777,6 +777,7 @@ impl LiveSeat {
                 return;
             }
         };
+        coauthor.set_page_may_edit(can_edit);
         // The socket is not open yet: the join goes when the page says it is.
         coauthor.disconnected(now_ms);
         let notes = Arc::clone(&self.notes);

@@ -169,8 +169,10 @@ pub struct WordCoauthor {
     last_alive_ms: Option<u64>,
     /// The newest log stamp seen, and when by the person's clock it was first seen.
     log_clock: Option<(i64, u64)>,
-    /// When a hold was last sent to move the log's clock past a stale hold.
+    /// When a keep was last sent to move the log's clock past a stale hold.
     last_nudge_ms: Option<u64>,
+    /// Whether the host lets this person write ([`Self::set_page_may_edit`]).
+    page_may_edit: bool,
     /// Own entries waiting for the server, oldest first, as the client queues them.
     own: VecDeque<OwnSent>,
     /// The highest log position applied, so an own entry met again in a catch-up settles nothing.
@@ -243,6 +245,7 @@ impl WordCoauthor {
             last_alive_ms: None,
             log_clock: None,
             last_nudge_ms: None,
+            page_may_edit: true,
             own: VecDeque::new(),
             highest_applied: 0,
             lost: BTreeMap::new(),
@@ -400,9 +403,9 @@ impl WordCoauthor {
 
     /// Time passed: sends the draft once it is [`TYPING_SEND_MS`] old, lets go of paragraphs the
     /// caret left or that went [`IDLE_RELEASE_MS`] without an edit, and says the person is still
-    /// there every [`KEEP_EVERY_MS`] while they hold anything. Takes over holds that have gone
-    /// stale with nobody writing ([`Self::awaits_stale_hold`]). Works without frames being
-    /// drawn, so a hidden tab still sends its typing.
+    /// there every [`KEEP_EVERY_MS`] while they hold anything. Moves the log's clock on when a
+    /// holder has gone silent with nobody writing ([`Self::awaits_stale_hold`]). Works without
+    /// frames being drawn, so a hidden tab still sends its typing.
     pub fn tick(&mut self, now_ms: u64) -> Vec<String> {
         let mut step = Step { send: std::mem::take(&mut self.outbox), events: Vec::new() };
         self.housekeeping(now_ms, &mut step);
@@ -871,23 +874,27 @@ impl WordCoauthor {
         (state.last_stamp_ms.saturating_sub(*alive) < STALE_MS).then_some(holder)
     }
 
+    /// Whether the host lets this person write, apart from what the room allows: without it
+    /// nothing is sent to move the log's clock.
+    pub fn set_page_may_edit(&mut self, may_edit: bool) {
+        self.page_may_edit = may_edit;
+    }
+
     /// Whether someone else holds a paragraph whose hold the log does not yet show as stale:
     /// the host should go on calling [`Self::tick`], as only that notices a holder gone silent
     /// when nobody writes.
     pub fn awaits_stale_hold(&self) -> bool {
-        self.client.phase() == Phase::Live && self.client.can_edit() && !self.wrong_base() && self.others_live_holds().next().is_some()
+        self.page_may_edit
+            && self.client.phase() == Phase::Live
+            && self.client.can_edit()
+            && !self.wrong_base()
+            && self.others_holds().next().is_some()
     }
 
-    /// The blocks others hold with a hold not stale by the newest log stamp, each with its
-    /// holder's last sign of life.
-    fn others_live_holds(&self) -> impl Iterator<Item = (BlockId, i64)> + '_ {
-        let state = self.editor.state();
-        state.holds.by_block.keys().filter_map(|id| {
-            let holder = self.held_by_other(*id)?;
-            Some((*id, *state.holds.alive_ms.get(&holder)?))
-        })
+    /// The blocks others hold, with their holders, leaving out holds the log shows as stale.
+    pub fn others_holds(&self) -> impl Iterator<Item = (BlockId, Participant)> + '_ {
+        self.editor.state().holds.by_block.keys().filter_map(|id| Some((*id, self.held_by_other(*id)?)))
     }
-
     fn note_log_time(&mut self, now_ms: u64) {
         let stamp = self.editor.state().last_stamp_ms;
         if self.log_clock.is_none_or(|(seen, _)| seen != stamp) {
@@ -897,22 +904,22 @@ impl WordCoauthor {
 
     /// Log time moves only when an entry is stamped, so a holder who has gone keeps their
     /// paragraphs for as long as nobody writes. Once the log's clock, carried on by the
-    /// person's own, says such a hold is stale, the person takes those paragraphs: the server's
-    /// stamp on that entry decides it for every editor. They are let go like any other hold.
-    fn free_stale_holds(&mut self, now_ms: u64, step: &mut Step) {
+    /// person's own, says such a hold is stale, a keep is sent: its stamp makes the hold stale
+    /// for every editor. It takes and changes nothing, so a holder who comes back still has
+    /// their paragraph until someone edits it.
+    fn move_log_clock(&mut self, now_ms: u64, step: &mut Step) {
         let Some((stamp, seen_ms)) = self.log_clock else { return };
-        // An own entry still on its way may well move the log's clock itself.
-        if !self.own.is_empty() || self.last_nudge_ms.is_some_and(|at| now_ms.saturating_sub(at) < KEEP_EVERY_MS) {
+        // An own entry still on its way moves the log's clock itself.
+        if !self.page_may_edit || !self.own.is_empty() || self.last_nudge_ms.is_some_and(|at| now_ms.saturating_sub(at) < KEEP_EVERY_MS) {
             return;
         }
         let log_now = stamp.saturating_add_unsigned(now_ms.saturating_sub(seen_ms));
-        let stale: Vec<BlockId> =
-            self.others_live_holds().filter(|(_, alive)| log_now.saturating_sub(*alive) >= STALE_MS).map(|(id, _)| id).collect();
-        if !stale.is_empty() && self.send_entry(&Entry::Hold { blocks: stale }, now_ms, step) {
+        let alive = &self.editor.state().holds.alive_ms;
+        let overdue = self.others_holds().any(|(_, holder)| alive.get(&holder).is_some_and(|at| log_now.saturating_sub(*at) >= STALE_MS));
+        if overdue && self.send_entry(&Entry::Keep, now_ms, step) {
             self.last_nudge_ms = Some(now_ms);
         }
     }
-
     /// The session goes back to what it showed before the command.
     fn put_back(&mut self, session: &mut Session, doc: Document, sel: Selection) {
         session.doc = doc;
@@ -1396,6 +1403,18 @@ impl WordCoauthor {
         if key.is_some() {
             self.editor.expect(local, &payload);
         }
+        // Whether the entry will mark the person alive, as `apply` decides it: a content entry
+        // only when it takes a free paragraph, or their first. Read before it is applied.
+        let alive = match entry {
+            Entry::Hold { .. } | Entry::Keep => true,
+            Entry::Blocks(blocks) => {
+                let state = self.editor.state();
+                !blocks.holds.is_empty()
+                    && (self.me().is_some_and(|me| !state.holds.holds_any(me))
+                        || blocks.holds.iter().any(|id| state.ids.locate(*id).is_some() && state.holds.holder(*id).is_none()))
+            }
+            Entry::Release { .. } => false,
+        };
         let step = match self.client.local(&mut self.editor, payload, Mode::ShowAtOnce, now_ms) {
             Ok(step) => step,
             Err(error) => {
@@ -1406,11 +1425,6 @@ impl WordCoauthor {
         self.next_local = local.saturating_add(1);
         let numbers = if makes_numbers { was.or_else(|| key.and_then(|k| self.editor.own_result(k)).map(|r| r.numbers.clone())) } else { None };
         self.own.push_back(OwnSent { key, numbers, told: false, undo: false });
-        let alive = match entry {
-            Entry::Hold { .. } | Entry::Keep => true,
-            Entry::Blocks(blocks) => !blocks.holds.is_empty(),
-            Entry::Release { .. } => false,
-        };
         if alive {
             self.last_alive_ms = Some(now_ms);
         }
@@ -1431,7 +1445,7 @@ impl WordCoauthor {
         }
     }
 
-    /// The draft, releases and keeps that are due, and stale holds to take over.
+    /// The draft, releases and keeps that are due, the log's clock included.
     fn housekeeping(&mut self, now_ms: u64, step: &mut Step) {
         self.note_log_time(now_ms);
         if self.client.phase() != Phase::Live || !self.client.can_edit() || self.wrong_base() {
@@ -1465,7 +1479,7 @@ impl WordCoauthor {
             self.send_entry(&Entry::Keep, now_ms, step);
         }
         self.last_edit.retain(|id, _| held.contains(id));
-        self.free_stale_holds(now_ms, step);
+        self.move_log_clock(now_ms, step);
     }
 
     /// A change made to the session outside [`Self::submit`] and not shared before the room

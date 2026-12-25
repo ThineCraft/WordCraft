@@ -2,9 +2,10 @@
 //!
 //! Applying reads only the entry, its stamp and its sender's participant number, so every
 //! editor that applies the same entries in the same order holds the same document, identities
-//! and holds. The stamp is read only where [`Applied::read_stamp`] says so: an entry whose
-//! outcome did not depend on it changes nothing stamp-related either (`alive_ms`,
-//! `last_stamp_ms`), because its author does not apply it again once it has one.
+//! and holds. Every stamped entry moves the log's clock (`last_stamp_ms`), whether or not it has
+//! an effect, so every entry reads its stamp ([`Applied::read_stamp`]) and its author applies it
+//! again once it has one. A holder's own sign of life (`alive_ms`) moves only for a hold, a
+//! keep, or a content entry whose holds depended on the stamp.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -23,7 +24,7 @@ pub struct SharedState {
     pub holds: Arc<Holds>,
     /// The display name of the author of the last content entry (D483).
     pub last_author: String,
-    /// The newest stamp a hold, keep or hold-taking entry was applied with.
+    /// The newest stamp an entry was applied with: the log's clock.
     pub last_stamp_ms: i64,
     /// Pictures named by an entry whose bytes this editor does not have yet, by key.
     pub missing_media: BTreeMap<String, MediaRef>,
@@ -93,24 +94,21 @@ pub struct Applied {
     pub read_stamp: bool,
 }
 
-/// Applies one entry; an entry that has no effect changes nothing.
+/// Applies one entry; an entry that has no effect changes nothing but the log's clock.
 pub fn apply(state: &mut SharedState, entry: &Entry, applying: Applying) -> Applied {
-    match entry {
+    let effect = match entry {
         Entry::Hold { blocks } => hold(state, blocks, applying),
         Entry::Release { blocks } => release(state, blocks, applying.participant),
         Entry::Keep => keep(state, applying),
         Entry::Blocks(blocks) => apply_blocks(state, blocks, applying),
-    }
-}
-
-fn invalid(why: impl Into<String>) -> NoEffect {
-    NoEffect::Invalid(why.into())
-}
-
-fn note_stamp(state: &mut SharedState, stamp_ms: Option<i64>) {
-    if let Some(stamp) = stamp_ms {
+    };
+    if let Some(stamp) = applying.stamp_ms {
         state.last_stamp_ms = state.last_stamp_ms.max(stamp);
     }
+    Applied { effect, read_stamp: true }
+}
+fn invalid(why: impl Into<String>) -> NoEffect {
+    NoEffect::Invalid(why.into())
 }
 
 fn note_media(doc: &Document, missing: &mut BTreeMap<String, MediaRef>, media: &MediaRef) {
@@ -124,16 +122,12 @@ fn has_repeats(ids: &[BlockId]) -> bool {
     ids.iter().collect::<BTreeSet<_>>().len() != ids.len()
 }
 
-/// A hold takes all its blocks or none, and always reads its stamp.
-fn hold(state: &mut SharedState, blocks: &[BlockId], applying: Applying) -> Applied {
-    let effect = check_hold(state, blocks, applying);
-    if effect.is_ok() {
-        Arc::make_mut(&mut state.holds).take(blocks, applying.participant, applying.stamp_ms);
-        note_stamp(state, applying.stamp_ms);
-    }
-    Applied { effect, read_stamp: true }
+/// A hold takes all its blocks or none.
+fn hold(state: &mut SharedState, blocks: &[BlockId], applying: Applying) -> Result<(), NoEffect> {
+    check_hold(state, blocks, applying)?;
+    Arc::make_mut(&mut state.holds).take(blocks, applying.participant, applying.stamp_ms);
+    Ok(())
 }
-
 fn check_hold(state: &SharedState, blocks: &[BlockId], applying: Applying) -> Result<(), NoEffect> {
     if blocks.is_empty() || has_repeats(blocks) {
         return Err(invalid("a hold names no block, or one block twice"));
@@ -151,46 +145,36 @@ fn check_hold(state: &SharedState, blocks: &[BlockId], applying: Applying) -> Re
 }
 
 /// A release frees only the sender's holds.
-fn release(state: &mut SharedState, blocks: &[BlockId], who: Participant) -> Applied {
+fn release(state: &mut SharedState, blocks: &[BlockId], who: Participant) -> Result<(), NoEffect> {
     let mine: Vec<BlockId> = blocks.iter().copied().filter(|id| state.holds.holder(*id) == Some(who)).collect();
-    let effect = if mine.is_empty() {
-        Err(NoEffect::NotHolder)
-    } else {
-        Arc::make_mut(&mut state.holds).release(&mine, who);
-        Ok(())
-    };
-    Applied { effect, read_stamp: false }
+    if mine.is_empty() {
+        return Err(NoEffect::NotHolder);
+    }
+    Arc::make_mut(&mut state.holds).release(&mine, who);
+    Ok(())
 }
 
 /// A keep marks the sender alive at its stamp.
-fn keep(state: &mut SharedState, applying: Applying) -> Applied {
+fn keep(state: &mut SharedState, applying: Applying) -> Result<(), NoEffect> {
     let who = applying.participant;
-    let effect = if !state.holds.holds_any(who) {
-        Err(NoEffect::NotHolder)
-    } else {
-        if let Some(stamp) = applying.stamp_ms {
-            Arc::make_mut(&mut state.holds).keep(who, stamp);
-            note_stamp(state, applying.stamp_ms);
-        }
-        Ok(())
-    };
-    Applied { effect, read_stamp: true }
+    if !state.holds.holds_any(who) {
+        return Err(NoEffect::NotHolder);
+    }
+    if let Some(stamp) = applying.stamp_ms {
+        Arc::make_mut(&mut state.holds).keep(who, stamp);
+    }
+    Ok(())
 }
-
 /// A `blocks` entry applies whole or not at all. First everything that does not depend on the
 /// stamp is checked (blocks exist, versions, anchors, identities); then the holds, which may.
-fn apply_blocks(state: &mut SharedState, entry: &BlocksEntry, applying: Applying) -> Applied {
+fn apply_blocks(state: &mut SharedState, entry: &BlocksEntry, applying: Applying) -> Result<(), NoEffect> {
     let who = applying.participant;
     // Numbers someone else took since the entry was made are changed first, alike everywhere.
-    let entry = match renumber::prepare(state, entry) {
-        Ok(entry) => entry,
-        Err(no) => return Applied { effect: Err(no), read_stamp: false },
-    };
+    let entry = renumber::prepare(state, entry)?;
     let entry = &*entry;
-    let Checked { touched, take } = match check_blocks(state, entry, who) {
-        Ok(checked) => checked,
-        Err(no) => return Applied { effect: Err(no), read_stamp: false },
-    };
+    let Checked { touched, take } = check_blocks(state, entry, who)?;
+    // Whether the holds came out as they did because of the stamp: then it marks the sender
+    // alive too.
     let mut read_stamp = false;
     let mut taken_from_others = Vec::new();
     for id in &touched {
@@ -200,7 +184,7 @@ fn apply_blocks(state: &mut SharedState, entry: &BlocksEntry, applying: Applying
         }
         read_stamp = true;
         if !state.holds.may_take(*id, who, applying.stamp_ms) {
-            return Applied { effect: Err(NoEffect::HeldByOther { block: *id, holder }), read_stamp };
+            return Err(NoEffect::HeldByOther { block: *id, holder });
         }
         taken_from_others.push(*id);
     }
@@ -212,10 +196,10 @@ fn apply_blocks(state: &mut SharedState, entry: &BlocksEntry, applying: Applying
 
     let mut work = Work { doc: state.doc.clone(), ids: (*state.ids).clone(), gone: Vec::new(), rev_map: Vec::new() };
     if let Err(why) = work.run(entry) {
-        return Applied { effect: Err(NoEffect::Invalid(why)), read_stamp };
+        return Err(NoEffect::Invalid(why));
     }
     if let Some(why) = crate::named::left_unnamed(&state.doc, &work.doc, entry) {
-        return Applied { effect: Err(NoEffect::Unnamed(why)), read_stamp };
+        return Err(NoEffect::Unnamed(why));
     }
     let mut missing = state.missing_media.clone();
     for media in &entry.media {
@@ -232,10 +216,7 @@ fn apply_blocks(state: &mut SharedState, entry: &BlocksEntry, applying: Applying
     state.holds = Arc::new(holds);
     state.missing_media = missing;
     state.last_author.clone_from(&entry.author);
-    if read_stamp {
-        note_stamp(state, applying.stamp_ms);
-    }
-    Applied { effect: Ok(()), read_stamp }
+    Ok(())
 }
 
 /// What a `blocks` entry needs from the holds.

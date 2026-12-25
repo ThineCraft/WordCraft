@@ -8,7 +8,7 @@ use wordcraft_coauthor::{Applying, BlockId, BlocksEntry, Container, Entry, Parti
 use wordcraft_doc::{Block, Document, InlineObject, Paragraph, PartKind, Path, Pos, RevisionKind, StoryRef};
 use wordcraft_engine::{Selection, Session};
 
-use crate::apply::{ANA, BEN, Room, caret, run};
+use crate::apply::{ANA, BEN, Room, caret, run, with_clock};
 
 /// Sends `entry` to both editors, which must agree, and checks that its author, applying it
 /// again without a stamp on the same agreed state, gets the same document and identities.
@@ -235,7 +235,7 @@ fn a_lost_race_leaves_no_orphan_footnote() {
     send(&mut room, ANA, 0, &a);
     let before = room.one.clone();
     assert!(room.send(BEN, 40_000, &b).effect.is_err());
-    assert_eq!(room.one, before);
+    assert_eq!(room.one, with_clock(before, 40_000));
     assert_eq!(parts_of(&room.one.doc, PartKind::Footnote).len(), 1);
 }
 

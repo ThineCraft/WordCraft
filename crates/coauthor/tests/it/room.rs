@@ -240,7 +240,7 @@ fn a_silent_holders_paragraph_is_freed_without_anyone_else_typing() {
 
     let now = 110 + STALE_MS as u64;
     let sent = eds[1].tick(now);
-    assert_eq!(entries(&sent).len(), 1, "one entry carries a fresh stamp");
+    assert_eq!(entries(&sent), vec![Entry::Keep], "one entry carries a fresh stamp");
     assert_eq!(eds[0].co.holder_of(held), Some(ana));
     server.share(&mut eds, 1, &sent, T0 + STALE_MS + 1, now + 10);
     eds[1].caret(body(1, 0));
@@ -249,7 +249,7 @@ fn a_silent_holders_paragraph_is_freed_without_anyone_else_typing() {
     assert_eq!(eds[1].text(1), "Ben Ana beta paragraph");
     assert_eq!(eds[1].co.holder_of(held), Some(ben));
 
-    // Left alone, Ben lets it go: nobody's bar stays on it.
+    // Left alone, Ben lets it go: nobody holds it.
     let idle = eds[1].tick(now + 20 + IDLE_RELEASE_MS);
     server.share(&mut eds, 1, &idle, T0 + STALE_MS + IDLE_RELEASE_MS as i64 + 20, now + 30 + IDLE_RELEASE_MS);
     assert_eq!(eds[0].co.holder_of(held), None);
@@ -291,6 +291,79 @@ fn a_stale_hold_that_stays_is_asked_about_once_per_keep_interval() {
         assert!(entries(&eds[1].tick(first_at + k * KEEP_EVERY_MS / 20)).is_empty(), "not again yet");
     }
     assert_eq!(entries(&eds[1].tick(first_at + KEEP_EVERY_MS)).len(), 1, "and again after the interval");
+}
+
+#[test]
+fn a_holder_who_comes_back_after_an_idle_editor_ticked_keeps_the_unsent_typing() {
+    let (mut server, mut eds) = silent_holder(110);
+    eds[0].co.disconnected(200);
+    assert!(entries(&eds[0].type_on("more ", 300)).is_empty());
+
+    let now = 110 + STALE_MS as u64;
+    for (at, stamp) in [(now, T0 + STALE_MS + 1), (now + 600, T0 + STALE_MS + 600)] {
+        let sent = eds[1].tick(at);
+        share_to(&mut server, &mut eds, 1, &sent, &[1], stamp, at + 10);
+    }
+
+    server.rejoin(&mut eds[0], now + 1_000);
+    let back = eds[0].tick(now + 2_000);
+    server.share(&mut eds, 0, &back, T0 + STALE_MS + 2_000, now + 2_010);
+    settle(&mut server, &mut eds, T0 + STALE_MS + 3_000, now + 3_000);
+    assert_eq!(eds[0].notices(), vec![]);
+    assert_eq!(eds[1].text(1), "Ana more beta paragraph");
+    agree(&eds);
+}
+
+#[test]
+fn two_waiting_editors_both_tick_and_neither_takes_the_paragraph() {
+    let (mut server, mut eds) = room(&["Ana", "Ben", "Cy"]);
+    let a = eds[0].type_at(body(1, 0), "Ana ", 100);
+    server.share(&mut eds, 0, &a, T0, 110);
+    let held = body_id(&eds[1], 1);
+    let now = 110 + STALE_MS as u64;
+    let ben = eds[1].tick(now);
+    let cy = eds[2].tick(now);
+    assert_eq!((entries(&ben), entries(&cy)), (vec![Entry::Keep], vec![Entry::Keep]));
+    order_batches(&mut server, &mut eds, &[(1, ben), (2, cy)], &[0, 1], T0 + STALE_MS + 1, now + 10);
+    settle(&mut server, &mut eds, T0 + STALE_MS + 1_000, now + 1_000);
+    for waiter in [eds[1].participant, eds[2].participant] {
+        assert_ne!(eds[0].co.holder_of(held), Some(waiter));
+    }
+    agree(&eds);
+    eds[2].caret(body(1, 0));
+    eds[2].submit("text.insert", json!({"text": "Cy "}), now + 2_000).expect("the paragraph can be typed in");
+}
+
+#[test]
+fn an_editor_waiting_in_the_stale_paragraph_does_not_come_to_hold_it() {
+    let (mut server, mut eds) = silent_holder(110);
+    let held = body_id(&eds[1], 1);
+    eds[1].caret(body(1, 1));
+    assert!(eds[1].submit("text.insert", json!({"text": "x"}), 200).is_err(), "Ana holds it");
+    let now = 110 + STALE_MS as u64;
+    let sent = eds[1].tick(now);
+    server.share(&mut eds, 1, &sent, T0 + STALE_MS + 1, now + 10);
+    assert_ne!(eds[1].co.holder_of(held), Some(eds[1].participant), "it is taken on the first edit only");
+    agree(&eds);
+}
+
+/// Every stamped entry moves the log's clock, so someone who goes on making paragraphs has to
+/// go on counting as there.
+#[test]
+fn a_holder_who_goes_on_pressing_enter_keeps_the_paragraph() {
+    let (mut server, mut eds) = silent_holder(110);
+    // At the end of her paragraph, each Enter makes the one she then holds.
+    eds[0].caret(body(1, "Ana beta paragraph".len()));
+    for k in 1..=10u64 {
+        let now = 110 + k * 5_000;
+        let mut sent = eds[0].submit("text.newParagraph", json!({}), now).expect("Enter is shared");
+        sent.extend(eds[0].tick(now));
+        server.share(&mut eds, 0, &sent, T0 + (k * 5_000) as i64, now + 10);
+    }
+    let hers = eds[0].s.sel.focus.clone();
+    eds[1].caret(hers);
+    let refused = eds[1].submit("text.insert", json!({"text": "x"}), 51_000);
+    assert!(matches!(refused, Err(WordLiveError::Refused(LiveNotice::HeldBy { .. }))), "{refused:?}");
 }
 
 #[test]

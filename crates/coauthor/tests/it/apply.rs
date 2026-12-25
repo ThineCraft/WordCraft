@@ -76,6 +76,11 @@ impl Room {
     }
 }
 
+/// `before` with the log's clock at `stamp`: all that an entry with no effect changes.
+pub(crate) fn with_clock(before: SharedState, stamp: i64) -> SharedState {
+    SharedState { last_stamp_ms: stamp, ..before }
+}
+
 pub(crate) fn run(s: &mut Session, command: &str, params: Value) {
     s.run(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
 }
@@ -156,7 +161,7 @@ fn blocks_entry_is_all_or_nothing() {
     let before = room.one.clone();
     let applied = room.send(ANA, 1_000, &entry);
     assert_eq!(applied.effect, Err(NoEffect::HeldByOther { block: middle, holder: BEN }));
-    assert_eq!(room.one, before);
+    assert_eq!(room.one, with_clock(before, 1_000));
     assert!([first, middle, last].iter().all(|id| room.one.ids.version(*id) == 0));
 }
 
@@ -173,7 +178,7 @@ fn stale_version_has_no_effect() {
     // Long after, when B's hold is stale.
     let applied = room.send(ANA, 40_000, &late);
     assert_eq!(applied.effect, Err(NoEffect::VersionChanged { block: x }));
-    assert_eq!(room.one, before);
+    assert_eq!(room.one, with_clock(before, 40_000));
     assert!(room.one.doc.body[0].as_para().unwrap().text.starts_with("Ben "));
 }
 
@@ -190,7 +195,7 @@ fn insert_after_a_removed_anchor_has_no_effect() {
     assert!(room.send(BEN, 0, &remove).effect.is_ok());
     let before = room.one.clone();
     assert_eq!(room.send(ANA, 1, &insert).effect, Err(NoEffect::MissingAnchor { block: anchor }));
-    assert_eq!(room.one, before);
+    assert_eq!(room.one, with_clock(before, 1));
 }
 
 #[test]
@@ -208,7 +213,7 @@ fn table_structure_needs_every_cell_paragraph_free_or_own() {
     let refused = room.send(ANA, 1_000, &entry);
     assert_eq!(refused.effect, Err(NoEffect::HeldByOther { block: corner, holder: BEN }));
     assert!(refused.read_stamp);
-    assert_eq!(room.one, before);
+    assert_eq!(room.one, with_clock(before, 1_000));
 
     room.send(BEN, 2_000, &Entry::Release { blocks: vec![corner] });
     let (entry, shown) = room.edit(ANA, add_row);
@@ -223,7 +228,7 @@ fn table_structure_needs_every_cell_paragraph_free_or_own() {
 }
 
 #[test]
-fn typing_in_a_held_paragraph_does_not_read_the_stamp() {
+fn typing_in_a_held_paragraph_moves_the_log_clock_and_no_sign_of_life() {
     let mut room = Room::new();
     let (first, _) = room.edit(ANA, type_in(1, "a"));
     let taking = room.send(ANA, 0, &first);
@@ -232,14 +237,16 @@ fn typing_in_a_held_paragraph_does_not_read_the_stamp() {
 
     let (more, _) = room.edit(ANA, type_in(1, "b"));
     let more = decode(&encode(&more).unwrap()).unwrap();
-    // The author applies it while it waits and never again; the others apply it with its stamp.
-    let author = apply(&mut room.one, &more, Applying { participant: ANA, stamp_ms: None });
-    let peer = apply(&mut room.two, &more, Applying { participant: ANA, stamp_ms: Some(5_000) });
-    assert!(author.effect.is_ok() && !author.read_stamp);
-    assert_eq!(author, peer);
-    assert_eq!(room.one, room.two);
+    // The author applies it while it waits, then again with its stamp; the others only then.
+    let mut waiting = room.one.clone();
+    let shown = apply(&mut waiting, &more, Applying { participant: ANA, stamp_ms: None });
+    assert!(shown.effect.is_ok() && shown.read_stamp, "so the author applies it again");
+    let alive = room.one.holds.alive_ms.clone();
+    let sent = room.send(ANA, 5_000, &more);
+    assert!(sent.effect.is_ok());
+    assert_eq!(room.one.last_stamp_ms, 5_000);
+    assert_eq!(room.one.holds.alive_ms, alive);
 }
-
 #[test]
 fn split_and_join_give_the_same_document_on_both_editors() {
     let mut room = Room::new();
@@ -354,7 +361,7 @@ fn every_paragraph_an_entry_changes_needs_its_hold_whatever_holds_names() {
     let before = room.one.clone();
     let refused = room.send(ANA, 1_000, &by_hand(body_ops(vec![replace(theirs)]), Vec::new(), Vec::new()));
     assert_eq!(refused.effect, Err(NoEffect::HeldByOther { block: theirs, holder: BEN }));
-    assert_eq!(room.one, before);
+    assert_eq!(room.one, with_clock(before, 1_000));
     // `holds` may name only paragraphs the entry changes.
     let naming_another = by_hand(body_ops(vec![replace(free)]), Vec::new(), vec![room.body(0)]);
     assert!(matches!(room.send(ANA, 1_500, &naming_another).effect, Err(NoEffect::Invalid(_))));

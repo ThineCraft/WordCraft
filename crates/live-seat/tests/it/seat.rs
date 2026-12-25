@@ -596,7 +596,45 @@ fn an_idle_app_wakes_while_anothers_hold_could_go_stale() {
     bob.after_frame(&mut session, 31);
     assert!(bob.next_wake().is_some(), "Ann's hold has to be watched");
     let out = bob.after_frame(&mut session, 30 + wordcraft_coauthor::STALE_MS as u64);
-    assert!(entries(&out).iter().any(|entry| matches!(entry, Entry::Hold { .. })), "her stale hold is taken over: {out:?}");
+    assert_eq!(entries(&out), vec![Entry::Keep], "the log's clock is moved on: {out:?}");
+}
+
+#[test]
+fn a_hold_the_log_shows_as_stale_is_not_listed() {
+    let typing = anns_typing(10);
+    let (mut bob, client) = opened(Arc::default(), 10);
+    let mut session = Session::new(Document::new());
+    join_live(&mut bob, &mut session, 3, 10);
+    for frame in &typing {
+        bob.handle(LivePageMsg::Frame(frame.clone()), 30);
+    }
+    bob.after_frame(&mut session, 31);
+    assert!(!bob.others().is_empty(), "Ann is editing");
+    // Bob types elsewhere, long after Ann was last heard from.
+    session.sel = Selection::caret(Pos::body(0, 0));
+    let (_, out) = bob.submit(&mut session, "text.insert", &json!({"text":"Bob "}), 40).unwrap();
+    for frame in ordered(&out, 3, &client, 1 + typing.len() as u64) {
+        let mut frame: Json = serde_json::from_str(&frame).unwrap();
+        frame["entry"]["at_ms"] = json!(T0 + 2 * wordcraft_coauthor::STALE_MS);
+        bob.handle(LivePageMsg::Frame(frame.to_string()), 50);
+    }
+    assert!(bob.others().is_empty(), "her bar goes: {:?}", bob.others());
+}
+
+#[test]
+fn a_tab_the_page_may_not_edit_does_not_tick_the_log() {
+    let typing = anns_typing(10);
+    let (mut seat, _) = opened_as(Arc::default(), false, 10);
+    let mut session = Session::new(Document::new());
+    join_live(&mut seat, &mut session, 3, 10);
+    for frame in &typing {
+        seat.handle(LivePageMsg::Frame(frame.clone()), 30);
+    }
+    let now = 30 + wordcraft_coauthor::STALE_MS as u64;
+    let mut out = seat.after_frame(&mut session, now);
+    out.extend(seat.handle(LivePageMsg::Tick, now + 1));
+    assert!(entries(&out).is_empty(), "{out:?}");
+    assert!(seat.next_wake().is_none(), "and nothing to wake for");
 }
 
 #[test]
