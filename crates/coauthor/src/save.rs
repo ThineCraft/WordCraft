@@ -22,12 +22,12 @@ pub struct SaveStamp {
     pub revision: u32,
 }
 
-/// The stamp of the checkpoint of `state` at `at`: the newest time the log recorded, the author
-/// of the last content entry, and the position. Where the log has recorded neither, the
-/// document's own values stay.
+/// The stamp of the checkpoint of `state` at `at`: when the log last changed the content, the
+/// author of the last content entry, and the position. Where the log has recorded no content,
+/// the document's own values stay.
 pub fn save_stamp(state: &SharedState, at: Seq) -> SaveStamp {
     let core = &state.doc.core;
-    let logged = (state.last_stamp_ms != 0).then(|| DateTime::from_timestamp_millis(state.last_stamp_ms)).flatten();
+    let logged = (state.modified_stamp_ms != 0).then(|| DateTime::from_timestamp_millis(state.modified_stamp_ms)).flatten();
     SaveStamp {
         modified: logged.map_or_else(|| core.modified.clone(), |t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string()),
         last_modified_by: if state.last_author.is_empty() { core.last_modified_by.clone() } else { state.last_author.clone() },

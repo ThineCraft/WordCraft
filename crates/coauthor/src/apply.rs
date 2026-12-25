@@ -26,6 +26,9 @@ pub struct SharedState {
     pub last_author: String,
     /// The newest stamp an entry was applied with: the log's clock.
     pub last_stamp_ms: i64,
+    /// The newest stamp a content entry that had an effect was applied with: when the document
+    /// was last modified, as a save writes it. 0 until there is one.
+    pub modified_stamp_ms: i64,
     /// Pictures named by an entry whose bytes this editor does not have yet, by key.
     pub missing_media: BTreeMap<String, MediaRef>,
 }
@@ -42,6 +45,7 @@ impl SharedState {
             holds: Arc::default(),
             last_author: String::new(),
             last_stamp_ms: 0,
+            modified_stamp_ms: 0,
             missing_media: BTreeMap::new(),
         })
     }
@@ -104,6 +108,9 @@ pub fn apply(state: &mut SharedState, entry: &Entry, applying: Applying) -> Appl
     };
     if let Some(stamp) = applying.stamp_ms {
         state.last_stamp_ms = state.last_stamp_ms.max(stamp);
+        if matches!(entry, Entry::Blocks(_)) && effect.is_ok() {
+            state.modified_stamp_ms = state.modified_stamp_ms.max(stamp);
+        }
     }
     Applied { effect, read_stamp: true }
 }

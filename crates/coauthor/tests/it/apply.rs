@@ -244,8 +244,10 @@ fn typing_in_a_held_paragraph_moves_the_log_clock_and_no_sign_of_life() {
     let alive = room.one.holds.alive_ms.clone();
     let sent = room.send(ANA, 5_000, &more);
     assert!(sent.effect.is_ok());
-    assert_eq!(room.one.last_stamp_ms, 5_000);
+    assert_eq!((room.one.last_stamp_ms, room.one.modified_stamp_ms), (5_000, 5_000));
     assert_eq!(room.one.holds.alive_ms, alive);
+    // Apart from the stamps, what the author showed while it waited is what everyone has.
+    assert_eq!(SharedState { last_stamp_ms: 5_000, modified_stamp_ms: 5_000, ..waiting }, room.one);
 }
 #[test]
 fn split_and_join_give_the_same_document_on_both_editors() {

@@ -124,7 +124,7 @@ fn session() -> (Document, SessionData) {
     holds.by_block.insert(first, 5);
     holds.alive_ms.insert(3, 1_000);
     holds.alive_ms.insert(5, 2_000);
-    (doc, SessionData { ids, holds, last_author: "Ana".into(), last_stamp_ms: 2_000 })
+    (doc, SessionData { ids, holds, last_author: "Ana".into(), last_stamp_ms: 2_000, modified_stamp_ms: 1_500 })
 }
 
 #[test]
@@ -136,6 +136,15 @@ fn session_data_round_trips() {
     assert_eq!(back.ids.locate(BlockId(3, 0)), Some((Container::Body, 1)));
     let revision = back.ids.revision_id(0).unwrap();
     assert_eq!(back.ids.revision_index(revision), Some(0));
+}
+
+#[test]
+fn session_data_without_a_modified_stamp_takes_the_log_clock() {
+    let (doc, data) = session();
+    let mut wire: serde_json::Value = serde_json::from_slice(&data.encode().unwrap()).unwrap();
+    assert!(wire.as_object_mut().unwrap().remove("modifiedStampMs").is_some());
+    let back = SessionData::decode(&doc, &serde_json::to_vec(&wire).unwrap()).unwrap();
+    assert_eq!(back.modified_stamp_ms, back.last_stamp_ms);
 }
 
 #[test]

@@ -97,6 +97,7 @@ impl LiveBase<'_> {
                     holds: Arc::new(data.holds),
                     last_author: data.last_author,
                     last_stamp_ms: data.last_stamp_ms,
+                    modified_stamp_ms: data.modified_stamp_ms,
                     missing_media: BTreeMap::new(),
                 })
             }

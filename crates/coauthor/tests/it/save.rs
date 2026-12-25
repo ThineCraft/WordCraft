@@ -14,12 +14,12 @@ use protocol::live::LiveClientMsg;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use wordcraft_coauthor::{
-    CheckpointFailure, IDLE_RELEASE_MS, LiveNotice, MediaHashes, SaveStamp, SharedState, TicketAnswer, WordCheckpoint, checkpoint_bytes, fingerprint,
-    media_key, save_stamp,
+    CheckpointFailure, Entry, IDLE_RELEASE_MS, LiveNotice, MediaHashes, SaveStamp, SharedState, TicketAnswer, WordCheckpoint, checkpoint_bytes,
+    fingerprint, media_key, save_stamp,
 };
 use wordcraft_doc::{Block, CharProps, Comment, Document, InlineObject, Paragraph, Part, PartKind, Revision, RevisionKind, para_block};
 
-use crate::support::{DeterministicServer, Ed, T0, agree, base, body, para, room_on, settle, text_of, uploaded};
+use crate::support::{DeterministicServer, Ed, T0, agree, base, body, entries, para, room_on, settle, text_of, uploaded};
 use wordcraft_engine::{Selection, Session};
 
 /// A PNG's signature and a few more bytes: enough to be carried as a picture.
@@ -128,13 +128,47 @@ fn checkpoint_stamps_come_from_the_log() {
     assert_eq!(core.modified, stamp.modified);
     assert_eq!(
         core.modified,
-        chrono::DateTime::from_timestamp_millis(eds[0].co.state().last_stamp_ms).expect("a time").format("%Y-%m-%dT%H:%M:%SZ").to_string()
+        chrono::DateTime::from_timestamp_millis(eds[0].co.state().modified_stamp_ms).expect("a time").format("%Y-%m-%dT%H:%M:%SZ").to_string()
     );
     assert!(core.modified.starts_with("20"), "not from the log: {}", core.modified);
     assert_eq!(core.last_modified_by, "Ben");
     assert_eq!(u64::from(core.revision), at.0);
     assert_eq!(core.created, "", "nothing is invented");
     assert_eq!(read(&cps[0].bytes).settings.zoom, eds[0].co.shared().settings.zoom);
+}
+
+/// The log's clock moves with every entry; the date saved in the file only with content.
+#[test]
+fn keeps_releases_and_ticks_leave_the_modified_date_alone() {
+    let (mut server, mut eds) = room_on(&base(), &["Ana", "Ben"]);
+    let typed = eds[0].type_at(body(1, 0), "Ana ", 100);
+    server.share(&mut eds, 0, &typed, T0, 110);
+    // She types on, so the keep falls due before she is idle.
+    let mut more = eds[0].type_on("on ", 5_000);
+    more.extend(eds[0].tick(5_500));
+    server.share(&mut eds, 0, &more, T0 + 5_000, 5_510);
+    let modified = |ed: &Ed, at: Seq| read(&ed.co.checkpoint(at).expect("a checkpoint").bytes).core.modified;
+    let first = modified(&eds[0], server.head());
+
+    // Ana says she is still there, and much later lets go.
+    let kept = eds[0].tick(10_100);
+    assert_eq!(entries(&kept), vec![Entry::Keep]);
+    server.share(&mut eds, 0, &kept, T0 + 3_600_000, 10_110);
+    let released = eds[0].tick(5_000 + IDLE_RELEASE_MS);
+    assert!(matches!(entries(&released)[..], [Entry::Release { .. }]), "{released:?}");
+    server.share(&mut eds, 0, &released, T0 + 7_200_000, 15_010);
+    let cps = checkpoints(&eds, server.head());
+    assert_same(&cps[0], &cps[1]);
+    assert_eq!(read(&cps[0].bytes).core.modified, first);
+
+    // Someone joining from that checkpoint writes the same date.
+    let mut joiner = Ed::from_checkpoint(&cps[0], "Cy");
+    server.join_at(&mut joiner, server.head().0, 30_010);
+    assert_eq!(modified(&joiner, server.head()), first);
+
+    let more = eds[1].type_at(body(3, 0), "Ben ", 40_000);
+    server.share(&mut eds, 1, &more, T0 + 10_800_000, 40_010);
+    assert!(modified(&eds[0], server.head()) > first, "content moves it");
 }
 
 #[test]
@@ -367,7 +401,7 @@ fn write_checkpoint_digests() {
 fn the_revision_saturates() {
     let (doc, _) = fixed_document();
     let mut state = SharedState::from_base(doc).expect("a state");
-    state.last_stamp_ms = 0;
+    state.modified_stamp_ms = 0;
     assert_eq!(save_stamp(&state, Seq(u64::MAX)).revision, u32::MAX);
 }
 

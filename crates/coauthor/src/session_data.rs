@@ -18,6 +18,7 @@ pub struct SessionData {
     pub holds: Holds,
     pub last_author: String,
     pub last_stamp_ms: i64,
+    pub modified_stamp_ms: i64,
 }
 
 impl SessionData {
@@ -28,6 +29,7 @@ impl SessionData {
             holds: (*state.holds).clone(),
             last_author: state.last_author.clone(),
             last_stamp_ms: state.last_stamp_ms,
+            modified_stamp_ms: state.modified_stamp_ms,
         }
     }
 
@@ -43,6 +45,7 @@ impl SessionData {
             holds: self.holds.clone(),
             last_author: self.last_author.clone(),
             last_stamp_ms: self.last_stamp_ms,
+            modified_stamp_ms: Some(self.modified_stamp_ms),
             restore,
         };
         let bytes = serde_json::to_vec(&wire).map_err(malformed)?;
@@ -67,7 +70,14 @@ impl SessionData {
         let wire: Wire = serde_json::from_slice(bytes).map_err(malformed)?;
         wire.restore.apply(doc)?;
         wire.ids.check_against(doc)?;
-        Ok(SessionData { ids: wire.ids, holds: wire.holds, last_author: wire.last_author, last_stamp_ms: wire.last_stamp_ms })
+        Ok(SessionData {
+            ids: wire.ids,
+            holds: wire.holds,
+            last_author: wire.last_author,
+            last_stamp_ms: wire.last_stamp_ms,
+            // Data written before this was kept apart had the one stamp for both.
+            modified_stamp_ms: wire.modified_stamp_ms.unwrap_or(wire.last_stamp_ms),
+        })
     }
 }
 
@@ -84,6 +94,8 @@ struct Wire {
     holds: Holds,
     last_author: String,
     last_stamp_ms: i64,
+    #[serde(default)]
+    modified_stamp_ms: Option<i64>,
     #[serde(default)]
     restore: Restore,
 }
