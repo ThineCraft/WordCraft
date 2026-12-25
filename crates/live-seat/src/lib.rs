@@ -62,6 +62,9 @@ use wordcraft_engine::Session;
 use wordcraft_ui_egui::WordApp;
 use wordcraft_ui_egui::live::{CheckpointProblem, LiveLink, LiveRefusal, OtherPlace, ShownNotice};
 
+/// How often the app looks again while another person holds a paragraph.
+const STALE_WATCH: Duration = Duration::from_secs(1);
+
 /// The largest server frame taken from the page.
 pub const MAX_FRAME_BYTES: usize = 2 << 20;
 /// The largest base file taken from the page, as for an ordinary open.
@@ -620,7 +623,8 @@ impl LiveSeat {
     }
 
     /// When the app should run [`Self::after_frame`] again at the latest: soon while the person
-    /// holds paragraphs or has changes waiting, so typing and keeps go out without input.
+    /// holds paragraphs or has changes waiting, so typing and keeps go out without input, and
+    /// every [`STALE_WATCH`] while someone else's hold could go stale.
     pub fn next_wake(&self) -> Option<Duration> {
         let coauthor = self.coauthor.as_ref().filter(|_| self.base_loaded)?;
         let me = coauthor.participant();
@@ -628,7 +632,10 @@ impl LiveSeat {
         if coauthor.presence_waiting() {
             return Some(Duration::from_millis(MIN_PRESENCE_INTERVAL_MS));
         }
-        (holds || coauthor.waiting() > 0).then(|| Duration::from_millis(TYPING_SEND_MS))
+        if holds || coauthor.waiting() > 0 {
+            return Some(Duration::from_millis(TYPING_SEND_MS));
+        }
+        coauthor.awaits_stale_hold().then_some(STALE_WATCH)
     }
 
     /// Whether the person may make shared changes: the page and the room both allow it.

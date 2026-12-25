@@ -6,7 +6,7 @@ use std::sync::Arc;
 use collab_live::client::LocalError;
 use protocol::live::{LiveClientMsg, MAX_PAYLOAD_BYTES};
 use serde_json::json;
-use wordcraft_coauthor::{BlockId, Container, Entry, IDLE_RELEASE_MS, LiveNotice, Op, STALE_MS, TYPING_SEND_MS, WordLiveError};
+use wordcraft_coauthor::{BlockId, Container, Entry, IDLE_RELEASE_MS, KEEP_EVERY_MS, LiveNotice, Op, STALE_MS, TYPING_SEND_MS, WordLiveError};
 use wordcraft_doc::{Block, Document, InlineObject, Table};
 use wordcraft_engine::{Selection, Session};
 
@@ -221,6 +221,76 @@ fn killed_holder_frees_the_paragraph_after_30_s_of_log_time() {
     assert_eq!(eds[1].co.holder_of(body_id(&eds[1], 1)), Some(ben));
     assert_eq!(eds[1].text(1), "Axna beta paragraph");
     agree(&eds);
+}
+
+/// Ana holds the second paragraph and goes silent; Ben has seen her hold at `seen` by his clock.
+fn silent_holder(seen: u64) -> (DeterministicServer, Vec<Ed>) {
+    let (mut server, mut eds) = room(&["Ana", "Ben"]);
+    let a = eds[0].type_at(body(1, 0), "Ana ", 100);
+    server.share(&mut eds, 0, &a, T0, seen);
+    (server, eds)
+}
+
+#[test]
+fn a_silent_holders_paragraph_is_freed_without_anyone_else_typing() {
+    let (mut server, mut eds) = silent_holder(110);
+    let (ana, ben) = (eds[0].participant, eds[1].participant);
+    let held = body_id(&eds[1], 1);
+    assert!(entries(&eds[1].tick(110 + STALE_MS as u64 - 1)).is_empty(), "not stale yet");
+
+    let now = 110 + STALE_MS as u64;
+    let sent = eds[1].tick(now);
+    assert_eq!(entries(&sent).len(), 1, "one entry carries a fresh stamp");
+    assert_eq!(eds[0].co.holder_of(held), Some(ana));
+    server.share(&mut eds, 1, &sent, T0 + STALE_MS + 1, now + 10);
+    eds[1].caret(body(1, 0));
+    let typed = eds[1].submit("text.insert", json!({"text": "Ben "}), now + 20).expect("the paragraph can be typed in");
+    server.share(&mut eds, 1, &typed, T0 + STALE_MS + 20, now + 30);
+    assert_eq!(eds[1].text(1), "Ben Ana beta paragraph");
+    assert_eq!(eds[1].co.holder_of(held), Some(ben));
+
+    // Left alone, Ben lets it go: nobody's bar stays on it.
+    let idle = eds[1].tick(now + 20 + IDLE_RELEASE_MS);
+    server.share(&mut eds, 1, &idle, T0 + STALE_MS + IDLE_RELEASE_MS as i64 + 20, now + 30 + IDLE_RELEASE_MS);
+    assert_eq!(eds[0].co.holder_of(held), None);
+    agree(&eds);
+}
+
+#[test]
+fn nothing_is_sent_while_no_hold_is_stale() {
+    // Nobody holds anything, however long it is.
+    let (_server, mut eds) = room(&["Ana", "Ben"]);
+    for k in 1..60u64 {
+        assert!(entries(&eds[1].tick(k * KEEP_EVERY_MS)).is_empty());
+    }
+
+    // Ana holds a paragraph and keeps saying so.
+    let (mut server, mut eds) = silent_holder(110);
+    for k in 1..12u64 {
+        let now = 110 + k * KEEP_EVERY_MS;
+        // She goes on typing, so she does not let go for being idle.
+        let mut kept = eds[0].type_on("a", now);
+        kept.extend(eds[0].tick(now));
+        assert!(entries(&kept).iter().any(|e| matches!(e, Entry::Keep | Entry::Blocks(_))), "Ana is there");
+        server.share(&mut eds, 0, &kept, T0 + (k * KEEP_EVERY_MS) as i64, now + 10);
+        assert!(entries(&eds[1].tick(now + KEEP_EVERY_MS - 1)).is_empty(), "Ben adds nothing to the log");
+    }
+}
+
+#[test]
+fn a_stale_hold_that_stays_is_asked_about_once_per_keep_interval() {
+    let (mut server, mut eds) = silent_holder(110);
+    let first_at = 110 + STALE_MS as u64;
+    let first = eds[1].tick(first_at);
+    assert_eq!(entries(&first).len(), 1);
+    // The room's clock says the hold is not stale yet, so it stays.
+    server.share(&mut eds, 1, &first, T0 + STALE_MS - 1, first_at + 1);
+    assert_eq!(eds[1].co.holder_of(body_id(&eds[1], 1)), Some(eds[0].participant));
+
+    for k in 1..20u64 {
+        assert!(entries(&eds[1].tick(first_at + k * KEEP_EVERY_MS / 20)).is_empty(), "not again yet");
+    }
+    assert_eq!(entries(&eds[1].tick(first_at + KEEP_EVERY_MS)).len(), 1, "and again after the interval");
 }
 
 #[test]

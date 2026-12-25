@@ -581,6 +581,24 @@ fn others_name_who_holds_what_and_held_paragraphs_refuse_with_their_name() {
     assert!(text(&session, 1).starts_with("Ann "), "nothing changed");
 }
 
+/// Ann goes silent holding a paragraph: the app keeps running while her hold could go stale, so
+/// Bob, doing nothing, still takes it over once his clock says it has.
+#[test]
+fn an_idle_app_wakes_while_anothers_hold_could_go_stale() {
+    let typing = anns_typing(10);
+    let (mut bob, _) = opened(Arc::default(), 10);
+    let mut session = Session::new(Document::new());
+    join_live(&mut bob, &mut session, 3, 10);
+    assert!(bob.next_wake().is_none(), "nothing to wake for while nobody holds anything");
+    for frame in &typing {
+        bob.handle(LivePageMsg::Frame(frame.clone()), 30);
+    }
+    bob.after_frame(&mut session, 31);
+    assert!(bob.next_wake().is_some(), "Ann's hold has to be watched");
+    let out = bob.after_frame(&mut session, 30 + wordcraft_coauthor::STALE_MS as u64);
+    assert!(entries(&out).iter().any(|entry| matches!(entry, Entry::Hold { .. })), "her stale hold is taken over: {out:?}");
+}
+
 #[test]
 fn a_tab_the_page_may_not_edit_is_refused() {
     let (mut seat, _) = opened_as(Arc::default(), false, 10);
